@@ -3,18 +3,21 @@ import { Vector3 } from 'three'
 import { RadarVisuals } from './scene/RadarVisuals'
 import { completeCoalSurface, snapshotField, createRadar, copyRadarAt, radarPosition, alignStation, validateRadar, type RadarConfig } from './simulation/RadarSimulation'
 import { createStoredZip, pointsToPly, scanResultFiles } from './io/RadarExporter'
-import { runScanBatch, type ScanBatch } from './simulation/ScanBatch'
+import { runScanBatch, type ScanBatch, type ScanProgress } from './simulation/ScanBatch'
 import { overlapPoints, stationTransform, registrationError } from './simulation/RadarAnalysis'
 import { downloadBlob } from './io/PointCloudExporter'
 import { createCircularYardScenery, YARD_VIEW_RADIUS } from './scene/CircularYardScenery'
 import { SceneController } from './scene/SceneController'
 import { applyBrushStroke } from './simulation/BrushEngine'
 import { CELL_SIZE, CLEARANCE_RADIUS, createCircularYard, isYardWorkArea, WALL_HEIGHT, YARD_RADIUS } from './simulation/CircularYard'
+import { createStripYard, STRIP_CELL_SIZE, STRIP_LENGTH, STRIP_WIDTH } from './simulation/StripYard'
+import { CIRCULAR_FOOTPRINT, STRIP_FOOTPRINT, containsPoint, snapToEdge, type YardFootprint } from './simulation/YardFootprint'
+import type { HeightField } from './simulation/HeightField'
 import { calculateCoalStatistics } from './simulation/VolumeCalculator'
 import type { BrushSettings, ToolMode } from './types'
 
 const propertyFields = [
-  ['x', '位置 X（m）', -60, 60], ['y', '位置 Y（m）', -60, 60], ['height', '离地高度 Z（m）', 0.1, 200],
+  ['x', '位置 X（m）', -STRIP_LENGTH / 2, STRIP_LENGTH / 2], ['y', '位置 Y（m）', -STRIP_WIDTH / 2, STRIP_WIDTH / 2], ['height', '离地高度 Z（m）', 0.1, 200],
   ['maxRange', '有效最远距离（m）', 0.1, 1000], ['gimbalSweep', '云台对称扫描角（°）', 0, 360],
 ] as const
 const app = document.querySelector<HTMLDivElement>('#app')!
@@ -23,7 +26,7 @@ app.innerHTML = `
     <header class="topbar">
       <div class="brand">
         <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-        <div><b>CoalForm</b><span>圆形料场仿真</span></div>
+        <div><b>CoalForm</b><span>自定义雷达布设</span></div>
       </div>
       <nav class="workspace-header" aria-label="仿真页面">
         <a class="workspace-link" href="./index.html"><span aria-hidden="true">←</span> 点云编辑</a>
@@ -32,9 +35,18 @@ app.innerHTML = `
     </header>
 
     <aside class="sidebar yard-sidebar" aria-label="料场控制">
+      <div class="yard-switch" role="group" aria-label="场地类型">
+        <button id="strip-yard" type="button" aria-pressed="true">条形料场</button>
+        <button id="circular-yard" type="button" aria-pressed="false">圆形料场</button>
+      </div>
       <section class="section">
-        <div class="section-heading"><div><h2>场地参数</h2><p>工程参考尺寸</p></div></div>
-        <dl class="yard-dimensions">
+        <div class="section-heading"><div><h2>场地参数</h2></div></div>
+        <dl class="yard-dimensions" id="strip-dimensions">
+          <div><dt>长度</dt><dd>${STRIP_LENGTH} m</dd></div>
+          <div><dt>宽度</dt><dd>${STRIP_WIDTH} m</dd></div>
+          <div><dt>仿真网格</dt><dd>${STRIP_CELL_SIZE} m</dd></div>
+        </dl>
+        <dl class="yard-dimensions" id="circular-dimensions" hidden>
           <div><dt>内径</dt><dd>${YARD_RADIUS * 2} m</dd></div>
           <div><dt>挡煤墙高</dt><dd>${WALL_HEIGHT} m</dd></div>
           <div><dt>中央禁堆半径</dt><dd>${CLEARANCE_RADIUS} m</dd></div>
@@ -59,14 +71,14 @@ app.innerHTML = `
         </div>
       </section>
       <section class="section radar-section">
-        <div class="section-heading"><div><h2>雷达扫描</h2><p>屋顶 / 墙顶布设 · 右键设置</p></div></div>
-        <label class="radar-select-label">新增布站模式<select id="placement-mode"><option value="roof">屋顶投影（默认 45 m）</option><option value="wall">墙顶内沿（15 m）</option></select></label>
+        <div class="section-heading"><div><h2>雷达扫描</h2></div></div>
+        <label class="radar-select-label">新增布站模式<select id="placement-mode"><option value="roof">顶部布设（默认 45 m）</option><option value="wall">边缘布设（默认 15 m）</option></select></label>
         <button id="add-radar" class="export-full-button" type="button" aria-pressed="false">＋ 新增雷达</button>
         <label class="radar-select-label">复制来源<select id="copy-radar-source"><option value="">暂无可复制雷达</option></select></label>
         <button id="copy-radar" class="export-full-button" type="button" aria-pressed="false" disabled>复制已有雷达</button>
-        <p id="radar-status" class="radar-help" role="status">屋顶模式自动切换俯视，左键放置；拖动标记可移动，Esc 取消。</p>
+        <p id="radar-status" class="radar-help" role="status"></p>
         <div id="radar-list" class="radar-list" aria-label="已布设雷达"></div>
-        <button id="roof-presets" class="export-full-button" type="button">添加四站屋顶示例（30 m / 45 m）</button>
+        <button id="roof-presets" class="export-full-button" type="button">添加四站顶部示例</button>
         <label class="radar-spacing">统一去重容差（m）<input id="dedup-tolerance" type="number" min="0" max="5" step="any" value="0"></label>
         <p class="radar-help">0 保留重复采样；正容差按顺序保留首个邻近点。所有雷达采用同一规则。</p>
         <button id="scan-radars" class="export-full-button" type="button" disabled>生成累计扫描快照</button>
@@ -74,6 +86,7 @@ app.innerHTML = `
         <progress id="scan-progress" max="1" value="0" aria-label="累计扫描进度"></progress>
         <p id="view-mode" class="radar-help">当前煤堆编辑 · 浅色范围为平地参考可达范围，不计煤堆遮挡</p>
         <p id="snapshot-info" class="radar-help">尚无扫描快照</p>
+        <button id="show-snapshot" class="export-full-button" type="button" disabled>查看扫描快照</button>
         <button id="show-live" class="export-full-button" type="button">返回当前煤堆编辑</button>
         <button id="export-snapshot-coal" class="export-full-button" type="button" disabled>导出快照完整煤面 PLY</button>
         <button id="export-coal" class="export-full-button" type="button">导出完整煤面 PLY</button>
@@ -88,7 +101,7 @@ app.innerHTML = `
         <label class="radar-spacing">最近邻阈值（m）<input id="overlap-threshold" type="number" min="0" max="10" step="any" value="0.5"></label>
         <button id="analyze-overlap" class="export-full-button" type="button">预览两站共同可见点</button>
         <pre id="overlap-result" class="radar-report">先生成扫描快照</pre>
-        <p class="radar-help">A→B、B→A 分别以各自全部有效点为分母。指标受采样密度及阈值影响，不作为拼接成功保证。参考可达范围按实际采样方向投影至地面，并受有效距离与圆场边界限制；不代表遮挡后的煤面覆盖。快照预览只显示实际煤面首击点。</p>
+        <p class="radar-help">A→B、B→A 分别以各自全部有效点为分母。指标受采样密度及阈值影响，不作为拼接成功保证。参考可达范围按实际采样方向投影至地面，并受有效距离与当前场地边界限制。快照预览只显示实际煤面首击点。</p>
         <pre id="station-reference" class="radar-report"></pre>
         <details><summary>输入 B→A 配准估计，与已知站位比较</summary>
           <div class="radar-estimate">${['yaw', 'x', 'y', 'z'].map(key => `<label>${key === 'yaw' ? '旋转角（°）' : `平移 ${key}（m）`}<input id="estimate-${key}" type="number" step="any" value="0"></label>`).join('')}</div>
@@ -100,11 +113,11 @@ app.innerHTML = `
       </section>
     </aside>
 
-    <main class="viewport" id="viewport" aria-label="圆形料场三维视图">
+    <main class="viewport" id="viewport" aria-label="条形料场三维视图">
       <div class="yard-view-controls" aria-label="观察视图">
         <button id="perspective-view" aria-pressed="true" type="button">立体</button>
         <button id="top-view" aria-pressed="false" type="button">俯视</button>
-        <button id="cutaway" aria-pressed="true" type="button">挡墙剖视</button>
+        <button id="cutaway" aria-pressed="true" type="button" hidden>挡墙剖视</button>
       </div>
       <div id="radar-properties" class="radar-properties" hidden role="dialog" aria-label="雷达属性">
         <div class="radar-properties-title"><b id="radar-title"></b><button id="close-radar" type="button" aria-label="关闭雷达属性">×</button></div>
@@ -123,7 +136,7 @@ app.innerHTML = `
         </fieldset>
         <label class="radar-select-label">扫描方式<select id="radar-scan-window"><option value="forward">前下方（270°–360°）</option><option value="full">原生完整 360°（默认）</option></select></label>
         <div class="radar-range-presets"><button type="button" data-range-preset="50">50 m</button><button type="button" data-range-preset="80">80 m</button></div>
-        <p>浅色范围为平地可达估算，实际覆盖以扫描点为准。新增默认：屋顶高 45 m、最远 58 m、云台对称 180°、原生完整 360°；32 条激光线、原生垂直视场 −16°～15°，均可调整；线束在所设范围内均匀分布（单线取中间角）。侧装 90°，旋转间隔 1°、云台间隔 3°、近距 0.05 m。有效距离为统一仿真截断，不代表真实逐通道量程。</p>
+        <p>浅色范围为平地可达估算，实际覆盖以扫描点为准。顶部默认高 45 m，最远 58 m，云台对称 180°，原生完整 360°。默认 32 条激光线，原生垂直视场 −16°～15°，线束均匀分布（单线取中间角）。侧装 90°，旋转间隔 1°，云台间隔 3°，近距 0.05 m。</p>
         <p id="radar-validation" role="status"></p>
         <button id="move-radar" class="export-full-button" type="button">重新选择投影位置</button>
         <button id="delete-radar" type="button">删除此雷达</button>
@@ -144,7 +157,24 @@ app.innerHTML = `
   </dialog>
 `
 
-const field = createCircularYard()
+interface YardSession {
+  field: HeightField
+  footprint: YardFootprint
+  radars: RadarConfig[]
+  nextRadarId: number
+  retainedBatch: ScanBatch | null
+  viewingSnapshot: boolean
+  scan: { abort: AbortController; progress: ScanProgress | null } | null
+  scanError: string
+}
+
+function createSession(field: HeightField, footprint: YardFootprint): YardSession {
+  return { field, footprint, radars: [], nextRadarId: 1, retainedBatch: null, viewingSnapshot: false, scan: null, scanError: '' }
+}
+
+const stripYard = createSession(createStripYard(), STRIP_FOOTPRINT)
+const circularYard = createSession(createCircularYard(), CIRCULAR_FOOTPRINT)
+let yard = stripYard
 const scenery = createCircularYardScenery()
 const scene = new SceneController(element('viewport'), scenery)
 scene.enableCameraAxes(element('viewport'))
@@ -152,19 +182,13 @@ const brush: BrushSettings = {
   mode: 'deposit', radius: 6, strength: 5, falloff: 0.6, maxHeight: 34, reposeAngleDeg: 37, relaxation: 0.35,
 }
 const { canvas } = scene
-const radars: RadarConfig[] = []
 const radarVisuals = new RadarVisuals()
 scene.addOverlay(radarVisuals.object)
-let radarExportBusy = false
-let nextRadarId = 1
 let placingRadar = false
 let ghostPoint: Vector3 | null = null
 let movingRadar: RadarConfig | null = null
 let copySource: RadarConfig | null = null
 let draggingRadar: number | null = null
-let retainedBatch: ScanBatch | null = null
-let scanAbort: AbortController | null = null
-let viewingSnapshot = false
 let selectedRadar: RadarConfig | null = null
 let rightStart: { x: number; y: number; id: number | null; moved: boolean } | null = null
 const resetButton = element<HTMLButtonElement>('reset-yard')
@@ -177,24 +201,61 @@ let frame = 0
 let lastPaintAt = 0
 let lastStatsAt = 0
 
-scene.setHeightField(field)
-setView(false)
-updateStatistics()
+showYard()
 
 function element<T extends HTMLElement = HTMLElement>(id: string): T {
   return document.getElementById(id) as T
 }
 
+function placementName(placement: RadarConfig['placement']): string {
+  if (yard === stripYard) return placement === 'wall' ? '边缘' : '顶部'
+  return placement === 'wall' ? '墙顶' : '屋顶'
+}
+
+function showYard(): void {
+  const isCircular = yard === circularYard
+  element('strip-yard').setAttribute('aria-pressed', String(!isCircular))
+  element('circular-yard').setAttribute('aria-pressed', String(isCircular))
+  element('strip-dimensions').hidden = isCircular
+  element('circular-dimensions').hidden = !isCircular
+  element('cutaway').hidden = !isCircular
+  element('viewport').setAttribute('aria-label', isCircular ? '圆形料场三维视图' : '条形料场三维视图')
+  const mode = element<HTMLSelectElement>('placement-mode')
+  mode.options[0].text = isCircular ? '屋顶投影（默认 45 m）' : '顶部布设（默认 45 m）'
+  mode.options[1].text = isCircular ? '墙顶内沿（15 m）' : '边缘布设（默认 15 m）'
+  mode.value = 'roof'
+  element('roof-presets').textContent = isCircular ? '添加四站屋顶示例（30 m / 45 m）' : '添加四站顶部示例'
+  scene.setContext(isCircular ? scenery : undefined)
+  updateBatchUI()
+  if (yard.viewingSnapshot) previewBatch()
+  else showLive()
+  setView(false)
+  refreshRadars()
+}
+
+function switchYard(next: YardSession): void {
+  if (yard === next) return
+  rightStart = null
+  selectedRadar = null
+  cancelRadarPlacement()
+  element('radar-properties').hidden = true
+  yard = next
+  showYard()
+}
+
+element('strip-yard').addEventListener('click', () => switchYard(stripYard))
+element('circular-yard').addEventListener('click', () => switchYard(circularYard))
+
 function updateStatistics(): void {
-  const stats = calculateCoalStatistics(viewingSnapshot && retainedBatch ? retainedBatch.field : field, density)
-  resetButton.disabled = stats.volume === 0
+  const stats = calculateCoalStatistics(yard.viewingSnapshot && yard.retainedBatch ? yard.retainedBatch.field : yard.field, density)
+  resetButton.disabled = yard.viewingSnapshot ? !yard.field.coal.some(value => value > 0) : stats.volume === 0
   element('stat-volume').textContent = stats.volume.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 })
   element('stat-mass').textContent = stats.mass.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 })
   element('stat-height').textContent = stats.maxHeight.toFixed(2)
 }
 
 function setView(topDown: boolean): void {
-  scene.fitToField(field, { outerRadius: YARD_VIEW_RADIUS, topDown })
+  scene.fitToField(yard.field, { outerRadius: yard === circularYard ? YARD_VIEW_RADIUS : undefined, topDown })
   element('perspective-view').setAttribute('aria-pressed', String(!topDown))
   element('top-view').setAttribute('aria-pressed', String(topDown))
 }
@@ -247,7 +308,7 @@ clearDialog.addEventListener('submit', (event) => {
   event.preventDefault()
   if ((event.submitter as HTMLButtonElement | null)?.value === 'confirm') {
     showLive()
-    field.clearCoal()
+    yard.field.clearCoal()
     scene.updateCoalMesh()
     updateStatistics()
   }
@@ -256,9 +317,10 @@ clearDialog.addEventListener('submit', (event) => {
 
 function updateHover(event: PointerEvent): void {
   if (placingRadar) { updateRadarGhost(event); return }
-  if (viewingSnapshot) { hover = null; from = null; scene.setBrush(null, brush.radius, brush.mode); return }
+  if (yard.viewingSnapshot) { hover = null; from = null; scene.setBrush(null, brush.radius, brush.mode); return }
   const hit = scene.pick(event.clientX, event.clientY)
-  hover = hit && isYardWorkArea(hit.x, hit.y) ? hit : null
+  const inside = hit && (yard === circularYard ? isYardWorkArea(hit.x, hit.y) : containsPoint(yard.footprint, hit.x, hit.y))
+  hover = inside ? hit : null
   if (!hover) from = null
   scene.setBrush(hover, brush.radius, brush.mode)
 }
@@ -268,7 +330,7 @@ function paint(time: number): void {
   const elapsed = Math.min(0.08, (time - lastPaintAt) / 1000)
   lastPaintAt = time
   if (hover) {
-    const changed = applyBrushStroke(field, from ?? hover, hover, elapsed, brush)
+    const changed = applyBrushStroke(yard.field, from ?? hover, hover, elapsed, brush)
     from = hover
     if (changed.length > 0) {
       scene.updateCoalMesh()
@@ -304,7 +366,7 @@ canvas.addEventListener('pointerleave', () => {
   scene.setBrush(null, brush.radius, brush.mode)
 })
 canvas.addEventListener('pointerdown', (event) => {
-  if (viewingSnapshot && event.button === 0) return
+  if (yard.viewingSnapshot && event.button === 0) return
   if (event.button === 2) {
     const object = scene.pickOverlay(event.clientX, event.clientY, radarVisuals.markers)
     rightStart = { x: event.clientX, y: event.clientY, id: object?.userData.radarId ?? null, moved: false }
@@ -312,7 +374,7 @@ canvas.addEventListener('pointerdown', (event) => {
   if (event.button === 0 && !placingRadar) {
     const object = scene.pickOverlay(event.clientX, event.clientY, radarVisuals.markers)
     if (object) {
-      movingRadar = radars.find(radar => radar.id === object.userData.radarId) ?? null
+      movingRadar = yard.radars.find(radar => radar.id === object.userData.radarId) ?? null
       if (movingRadar) {
         endStroke()
         selectedRadar = movingRadar
@@ -357,11 +419,11 @@ function showLive(): void {
   endStroke()
   hover = null
   from = null
-  viewingSnapshot = false
+  yard.viewingSnapshot = false
   radarVisuals.setReferenceVisible(true)
   element('view-mode').textContent = '当前煤堆编辑 · 浅色范围为平地参考可达范围，不计煤堆遮挡'
-  radarVisuals.update(radars, selectedRadar?.id)
-  scene.setHeightField(field)
+  radarVisuals.update(yard.radars, selectedRadar?.id, yard.footprint)
+  scene.setHeightField(yard.field, { showFlatGround: yard === stripYard })
   radarVisuals.setPreview([])
   updateStatistics()
 }
@@ -381,26 +443,37 @@ function setRadarPlacement(active: boolean): void {
   element<HTMLSelectElement>('copy-radar-source').disabled = active && copySource !== null
   if (active) {
     if (placementMode() === 'roof') setView(true)
-    element('radar-status').textContent = placementMode() === 'roof' ? '在圆场投影内左键选择屋顶位置，Esc 取消。' : '移动至墙顶内沿，左键放置；Esc 取消。'
-    if (copySource) element('radar-status').textContent = `复制雷达 ${copySource.id} · 继承${placementMode() === 'wall' ? '墙顶吸附' : '屋顶投影'}模式，高度 ${copySource.height} m；左键选择新位置，Esc 取消。`
+    const target = placementMode() === 'roof' ? '在场地投影范围内左键选择位置' : `移动至${yard === circularYard ? '墙顶内沿' : '场地边线'}附近，左键放置`
+    const copy = copySource ? `复制雷达 ${copySource.id} · ${placementName(placementMode())} ${copySource.height} m。 ` : ''
+    element('radar-status').textContent = `${copy}${target}，Esc 取消。`
   } else {
     movingRadar = null
     copySource = null
-    if (wasPlacing && !radarExportBusy) element('radar-status').textContent = `已布设 ${radars.length} 台雷达 · 拖动移动 / 右键设置${retainedBatch ? ' · 修改不改变已保留快照' : ''}`
+    if (wasPlacing) updateScanControls()
   }
   canvas.style.cursor = active ? 'crosshair' : ''
 }
+
+function cancelRadarPlacement(): void {
+  const pointer = draggingRadar
+  draggingRadar = null
+  if (pointer !== null && canvas.hasPointerCapture(pointer)) canvas.releasePointerCapture(pointer)
+  setRadarPlacement(false)
+}
+
 function updateRadarGhost(event: PointerEvent): void {
   const mode = placementMode()
-  const point = scene.pickPlane(event.clientX, event.clientY, draggingRadar !== null ? radarPosition(movingRadar!).z : mode === 'roof' ? 0 : WALL_HEIGHT)
+  const projectionHeight = movingRadar && draggingRadar !== null
+    ? radarPosition(movingRadar).z
+    : yard === circularYard && mode === 'wall' ? WALL_HEIGHT : 0
+  const point = scene.pickPlane(event.clientX, event.clientY, projectionHeight)
   ghostPoint = null
   if (point) {
-    const distance = Math.hypot(point.x, point.y)
-    if (mode === 'roof' && distance <= YARD_RADIUS) ghostPoint = new Vector3(point.x, point.y, movingRadar?.height ?? copySource?.height ?? 45)
-    if (mode === 'wall' && Math.abs(distance - YARD_RADIUS) <= 5) {
-      const angle = Math.atan2(point.y, point.x)
-      ghostPoint = new Vector3(Math.cos(angle) * YARD_RADIUS, Math.sin(angle) * YARD_RADIUS, movingRadar?.height ?? copySource?.height ?? WALL_HEIGHT)
-    }
+    const position = mode === 'wall'
+      ? snapToEdge(yard.footprint, point, 5)
+      : containsPoint(yard.footprint, point.x, point.y) ? point : null
+    const height = movingRadar?.height ?? copySource?.height ?? (mode === 'wall' ? WALL_HEIGHT : 45)
+    if (position) ghostPoint = new Vector3(position.x, position.y, height)
   }
   radarVisuals.showGhost(ghostPoint)
   scene.setBrush(null, brush.radius, brush.mode)
@@ -412,65 +485,67 @@ function commitRadarPlacement(): void {
     movingRadar.y = ghostPoint.y
     alignStation(movingRadar)
   } else if (copySource) {
-    if (!radars.some(radar => radar.id === copySource!.id)) { setRadarPlacement(false); element('radar-status').textContent = '复制来源已删除，请重新选择。'; return }
-    radars.push(copyRadarAt(copySource, nextRadarId, ghostPoint.x, ghostPoint.y))
-    nextRadarId++
-  } else radars.push(createRadar(nextRadarId++, ghostPoint.x, ghostPoint.y, placementMode()))
+    if (!yard.radars.some(radar => radar.id === copySource!.id)) { setRadarPlacement(false); element('radar-status').textContent = '复制来源已删除，请重新选择。'; return }
+    yard.radars.push(copyRadarAt(copySource, yard.nextRadarId, ghostPoint.x, ghostPoint.y, yard.footprint))
+    yard.nextRadarId++
+  } else yard.radars.push(createRadar(yard.nextRadarId++, ghostPoint.x, ghostPoint.y, placementMode()))
   const moved = movingRadar
   setRadarPlacement(false)
   refreshRadars()
   if (moved) openRadar(moved, canvas.getBoundingClientRect().left + 24, canvas.getBoundingClientRect().top + 70)
 }
 function refreshRadars(): void {
-  radarVisuals.update(viewingSnapshot && retainedBatch ? retainedBatch.results.map(result => result.radar) : radars, selectedRadar?.id)
-  for (const id of ['scan-radars', 'export-radars']) element<HTMLButtonElement>(id).disabled = radarExportBusy || (id === 'scan-radars' ? radars.length === 0 : !retainedBatch && radars.length === 0)
-  if (!radarExportBusy) element('radar-status').textContent = `已布设 ${radars.length} 台雷达 · 拖动移动 / 右键设置${retainedBatch ? ' · 修改不改变已保留快照' : ''}`
+  radarVisuals.update(yard.viewingSnapshot && yard.retainedBatch ? yard.retainedBatch.results.map(result => result.radar) : yard.radars, selectedRadar?.id, yard.footprint)
+  updateScanControls()
   const sources = element<HTMLSelectElement>('copy-radar-source')
   const previous = sources.value
   sources.replaceChildren()
-  if (!radars.length) sources.add(new Option('暂无可复制雷达', ''))
-  for (const radar of radars) sources.add(new Option(`雷达 ${String(radar.id).padStart(3, '0')} · ${radar.placement === 'wall' ? '墙顶' : '屋顶'}`, String(radar.id)))
-  if (radars.some(radar => String(radar.id) === previous)) sources.value = previous
-  element<HTMLButtonElement>('copy-radar').disabled = radars.length === 0
-  if (copySource && !radars.some(radar => radar.id === copySource!.id)) { setRadarPlacement(false); element('radar-status').textContent = '复制来源已删除，请重新选择。' }
-  element('radar-list').replaceChildren(...radars.map(radar => {
+  if (!yard.radars.length) sources.add(new Option('暂无可复制雷达', ''))
+  for (const radar of yard.radars) sources.add(new Option(`雷达 ${String(radar.id).padStart(3, '0')} · ${placementName(radar.placement)}`, String(radar.id)))
+  if (yard.radars.some(radar => String(radar.id) === previous)) sources.value = previous
+  element<HTMLButtonElement>('copy-radar').disabled = yard.radars.length === 0
+  if (copySource && !yard.radars.some(radar => radar.id === copySource!.id)) { setRadarPlacement(false); element('radar-status').textContent = '复制来源已删除，请重新选择。' }
+  element('radar-list').replaceChildren(...yard.radars.map(radar => {
     const button = document.createElement('button')
     button.type = 'button'
     button.dataset.radarId = String(radar.id)
     button.style.setProperty('--radar-color', radar.color)
     const p = radarPosition(radar)
-    button.textContent = `雷达 ${String(radar.id).padStart(3, '0')} · ${radar.placement === 'wall' ? '墙顶' : '屋顶'} (${p.x.toFixed(1)}, ${p.y.toFixed(1)}, ${p.z.toFixed(1)})`
+    button.textContent = `雷达 ${String(radar.id).padStart(3, '0')} · ${placementName(radar.placement)} (${p.x.toFixed(1)}, ${p.y.toFixed(1)}, ${p.z.toFixed(1)})`
     button.addEventListener('click', () => openRadar(radar, canvas.getBoundingClientRect().left + 24, canvas.getBoundingClientRect().top + 70))
     return button
   }))
 }
 function openRadar(radar: RadarConfig, clientX: number, clientY: number): void {
   if (placingRadar) setRadarPlacement(false)
-  if (viewingSnapshot) showLive()
+  if (yard.viewingSnapshot) showLive()
   selectedRadar = radar
   element<HTMLSelectElement>('radar-scan-window').value = radar.spinSweep === 360 ? 'full' : 'forward'
-  radarVisuals.update(radars, radar.id)
+  radarVisuals.update(yard.radars, radar.id, yard.footprint)
   const panel = element('radar-properties')
   const bounds = element('viewport').getBoundingClientRect()
   panel.hidden = false
   panel.style.left = `${Math.max(8, Math.min(bounds.width - panel.offsetWidth - 8, clientX - bounds.left + 12))}px`
   panel.style.top = `${Math.max(58, Math.min(bounds.height - panel.offsetHeight - 8, clientY - bounds.top + 12))}px`
-  element('radar-title').textContent = `雷达 ${String(radar.id).padStart(3, '0')} · ${radar.placement === 'wall' ? '墙顶' : '屋顶'}`
+  element('radar-title').textContent = `雷达 ${String(radar.id).padStart(3, '0')} · ${placementName(radar.placement)}`
   element('radar-validation').textContent = ''
   for (const key of ['beamCount', 'beamMin', 'beamMax'] as const) element<HTMLInputElement>(`radar-${key}`).value = String(radar[key])
   updateBeamSummary(radar)
-  for (const [key] of propertyFields) {
+  for (const [key, , min, max] of propertyFields) {
     const input = element<HTMLInputElement>(`radar-${key}`)
+    const circularCoordinate = yard === circularYard && (key === 'x' || key === 'y')
+    input.min = String(circularCoordinate ? -YARD_RADIUS : min)
+    input.max = String(circularCoordinate ? YARD_RADIUS : max)
     input.value = String(radar[key])
     input.readOnly = radar.placement === 'wall' && (key === 'x' || key === 'y')
-    input.title = input.readOnly ? '墙顶坐标通过拖动标记或重新选择位置修改，保持内沿圆周约束。' : ''
+    input.title = input.readOnly ? '请拖动雷达标记或重新选择位置，站位将吸附到场地边线。' : ''
   }
 }
 
 element('add-radar').addEventListener('click', () => setRadarPlacement(!placingRadar))
 element('copy-radar').addEventListener('click', () => {
   if (placingRadar && copySource) { setRadarPlacement(false); return }
-  const source = radars.find(radar => radar.id === Number(element<HTMLSelectElement>('copy-radar-source').value))
+  const source = yard.radars.find(radar => radar.id === Number(element<HTMLSelectElement>('copy-radar-source').value))
   if (!source) { setRadarPlacement(false); element('radar-status').textContent = '请先新增雷达并选择有效复制来源。'; return }
   setRadarPlacement(false)
   copySource = { ...source }
@@ -487,9 +562,7 @@ element('move-radar').addEventListener('click', () => {
 })
 window.addEventListener('keydown', event => {
   if (event.key === 'Escape') {
-    if (draggingRadar !== null && canvas.hasPointerCapture(draggingRadar)) canvas.releasePointerCapture(draggingRadar)
-    draggingRadar = null
-    setRadarPlacement(false)
+    cancelRadarPlacement()
     element('radar-properties').hidden = true
   }
 })
@@ -503,7 +576,7 @@ canvas.addEventListener('pointerup', event => {
   }
   if (event.button !== 2 || !rightStart) return
   if (!rightStart.moved && rightStart.id !== null) {
-    const radar = radars.find(r => r.id === rightStart!.id)
+    const radar = yard.radars.find(r => r.id === rightStart!.id)
     if (radar) openRadar(radar, event.clientX, event.clientY)
   }
   rightStart = null
@@ -517,7 +590,7 @@ for (const [key] of propertyFields) {
     const candidate = { ...selectedRadar, [key]: input.valueAsNumber }
     alignStation(candidate)
     try {
-      validateRadar(candidate)
+      validateRadar(candidate, yard.footprint)
       Object.assign(selectedRadar, candidate)
       element('radar-validation').textContent = ''
       refreshRadars()
@@ -543,7 +616,7 @@ element('apply-radar-beams').addEventListener('click', () => {
   // 三个草稿值一次性验证并应用，避免先改一个端点时因临时交叉而丢失输入。
   const candidate = { ...selectedRadar, beamCount: count.valueAsNumber, beamMin: lower.valueAsNumber, beamMax: upper.valueAsNumber }
   try {
-    validateRadar(candidate)
+    validateRadar(candidate, yard.footprint)
     Object.assign(selectedRadar, candidate)
     updateBeamSummary(selectedRadar)
     element('radar-validation').textContent = '已应用线束设置；参考范围已更新，保留的扫描快照不变。'
@@ -565,7 +638,7 @@ for (const button of document.querySelectorAll<HTMLButtonElement>('[data-range-p
 })
 element('delete-radar').addEventListener('click', () => {
   if (!selectedRadar) return
-  radars.splice(radars.indexOf(selectedRadar), 1)
+  yard.radars.splice(yard.radars.indexOf(selectedRadar), 1)
   selectedRadar = null
   element('radar-properties').hidden = true
   refreshRadars()
@@ -573,7 +646,11 @@ element('delete-radar').addEventListener('click', () => {
 element('roof-presets').addEventListener('click', () => {
   setRadarPlacement(false)
   showLive()
-  for (let i = 0; i < 4; i++) radars.push(createRadar(nextRadarId++, 30 * Math.cos(i * Math.PI / 2), 30 * Math.sin(i * Math.PI / 2)))
+  if (yard === stripYard) {
+    for (const offset of [-3, -1, 1, 3]) yard.radars.push(createRadar(yard.nextRadarId++, offset * STRIP_LENGTH / 8, 0))
+  } else {
+    for (let i = 0; i < 4; i++) yard.radars.push(createRadar(yard.nextRadarId++, 30 * Math.cos(i * Math.PI / 2), 30 * Math.sin(i * Math.PI / 2)))
+  }
   setView(true)
   refreshRadars()
 })
@@ -584,85 +661,114 @@ function exportCoal(points: ReturnType<typeof completeCoalSurface>, name: string
   downloadBlob(new Blob([pointsToPly(points, undefined, snapshotId).buffer], { type: 'application/octet-stream' }), name)
   element('radar-status').textContent = `已导出${snapshotId ? `快照 ${snapshotId}` : '当前'}完整煤面：${points.length.toLocaleString()} 点`
 }
-element('export-coal').addEventListener('click', () => { endStroke(); exportCoal(completeCoalSurface(snapshotField(field)), 'coal_surface_current.ply') })
+element('export-coal').addEventListener('click', () => { endStroke(); exportCoal(completeCoalSurface(snapshotField(yard.field)), 'coal_surface_current.ply') })
 element('export-snapshot-coal').addEventListener('click', () => {
-  if (retainedBatch) exportCoal(completeCoalSurface(retainedBatch.field), `coal_surface_${retainedBatch.id}.ply`, retainedBatch.id)
+  if (yard.retainedBatch) exportCoal(completeCoalSurface(yard.retainedBatch.field), `coal_surface_${yard.retainedBatch.id}.ply`, yard.retainedBatch.id)
 })
-async function generateBatch(): Promise<boolean> {
-  if (radarExportBusy || radars.length === 0) return false
-  const input = element<HTMLInputElement>('dedup-tolerance')
-  if (!input.validity.valid || !Number.isFinite(input.valueAsNumber)) { element('radar-status').textContent = '请输入有效去重容差。'; return false }
-  endStroke()
-  radarExportBusy = true
-  scanAbort = new AbortController()
-  element('cancel-scan').hidden = false
-  element('scan-radars').textContent = '正在计算累计射线…'
-  refreshRadars()
-  try {
-    retainedBatch = await runScanBatch(field, radars, input.valueAsNumber, { signal: scanAbort.signal, progress: progress => {
-      element<HTMLProgressElement>('scan-progress').value = progress.total ? progress.completed / progress.total : 1
-      element('radar-status').textContent = `雷达 ${progress.radarId} · ${progress.completed.toLocaleString()} / ${progress.total.toLocaleString()} 条射线 · ${progress.retained.toLocaleString()} 点`
-    } })
-    updateBatchUI()
-    return true
-  } catch (error) {
-    element('radar-status').textContent = error instanceof Error ? error.message : '扫描失败'
-    return false
-  } finally {
-    radarExportBusy = false
-    scanAbort = null
-    element('cancel-scan').hidden = true
-    element('scan-radars').textContent = '重新生成累计扫描快照'
-    for (const id of ['scan-radars', 'export-radars']) element<HTMLButtonElement>(id).disabled = id === 'scan-radars' ? radars.length === 0 : !retainedBatch && radars.length === 0
+function updateScanControls(): void {
+  const scanButton = element<HTMLButtonElement>('scan-radars')
+  scanButton.disabled = yard.scan !== null || yard.radars.length === 0
+  scanButton.textContent = yard.scan ? '正在计算累计射线…' : yard.retainedBatch ? '重新生成累计扫描快照' : '生成累计扫描快照'
+  element<HTMLButtonElement>('export-radars').disabled = yard.scan !== null || (!yard.retainedBatch && yard.radars.length === 0)
+  element('cancel-scan').hidden = !yard.scan
+  const progress = yard.scan?.progress
+  element<HTMLProgressElement>('scan-progress').value = progress?.total
+    ? progress.completed / progress.total : Number(!yard.scan && !!yard.retainedBatch)
+  if (progress) {
+    element('radar-status').textContent = `雷达 ${progress.radarId} · ${progress.completed.toLocaleString()} / ${progress.total.toLocaleString()} 条射线 · ${progress.retained.toLocaleString()} 点`
+  } else if (!placingRadar) {
+    const radarStatus = yard.radars.length
+      ? `已布设 ${yard.radars.length} 台雷达 · 拖动移动 / 右键设置`
+      : `${placementName('roof')}模式自动切换俯视，左键放置，Esc 取消。`
+    element('radar-status').textContent = yard.scanError || radarStatus
   }
 }
-element('cancel-scan').addEventListener('click', () => scanAbort?.abort())
+
+async function generateBatch(): Promise<ScanBatch | null> {
+  const session = yard
+  if (session.scan || session.radars.length === 0) return null
+  const input = element<HTMLInputElement>('dedup-tolerance')
+  if (!input.validity.valid || !Number.isFinite(input.valueAsNumber)) { element('radar-status').textContent = '请输入有效去重容差。'; return null }
+  endStroke()
+  const scan = { abort: new AbortController(), progress: null as ScanProgress | null }
+  session.scan = scan
+  session.scanError = ''
+  updateScanControls()
+  try {
+    const batch = await runScanBatch(session.field, session.radars, input.valueAsNumber, {
+      signal: scan.abort.signal,
+      footprint: session.footprint,
+      progress: progress => {
+        scan.progress = progress
+        if (yard === session) updateScanControls()
+      },
+    })
+    session.retainedBatch = batch
+    if (yard === session) {
+      updateBatchUI()
+      if (!placingRadar && draggingRadar === null && pointerId === null) previewBatch()
+    } else session.viewingSnapshot = true
+    return batch
+  } catch (error) {
+    session.scanError = error instanceof Error ? error.message : '扫描失败'
+    return null
+  } finally {
+    session.scan = null
+    if (yard === session) updateScanControls()
+  }
+}
+element('cancel-scan').addEventListener('click', () => yard.scan?.abort.abort())
 element('scan-radars').addEventListener('click', () => { void generateBatch() })
 element('export-radars').addEventListener('click', async () => {
-  if (radarExportBusy) return
-  if (!retainedBatch && !await generateBatch()) return
-  if (!retainedBatch) return
-  const files = scanResultFiles(retainedBatch)
-  downloadBlob(createStoredZip(files), `radar_${retainedBatch.id}.zip`)
-  element('radar-status').textContent = `快照 ${retainedBatch.id}：${retainedBatch.results.length} 台 × 2 组，共 ${files.length} 个 PLY（含成对空扫描）`
+  const session = yard
+  if (session.scan) return
+  const batch = session.retainedBatch ?? await generateBatch()
+  if (!batch) return
+  const files = scanResultFiles(batch)
+  downloadBlob(createStoredZip(files), `radar_${batch.id}.zip`)
+  if (yard === session) element('radar-status').textContent = `快照 ${batch.id}：${batch.results.length} 台 × 2 组，共 ${files.length} 个 PLY（含成对空扫描）`
 })
 function updateBatchUI(): void {
-  if (!retainedBatch) return
-  const batch = retainedBatch
-  element('snapshot-info').textContent = `${batch.id}\n${batch.createdAt} · 去重 ${batch.tolerance} m\n${batch.results.map(result => `雷达 ${result.radar.id}：${result.points.length.toLocaleString()} 点 / ${result.rawHits.toLocaleString()} 煤面首击 / ${result.candidates.toLocaleString()} 射线；${result.radar.beamCount} 条激光线，原生垂直视场 ${result.radar.beamMin}°～${result.radar.beamMax}°`).join('\n')}\n参数已冻结；现场编辑不会改变本批结果。`
-  element<HTMLButtonElement>('export-snapshot-coal').disabled = false
+  const batch = yard.retainedBatch
+  element('snapshot-info').textContent = batch
+    ? `${batch.id}\n${batch.createdAt} · 去重 ${batch.tolerance} m\n${batch.results.map(result => `雷达 ${result.radar.id}：${result.points.length.toLocaleString()} 点 / ${result.rawHits.toLocaleString()} 煤面首击 / ${result.candidates.toLocaleString()} 射线；${result.radar.beamCount} 条激光线，原生垂直视场 ${result.radar.beamMin}°～${result.radar.beamMax}°`).join('\n')}\n参数已冻结；现场编辑不会改变本批结果。`
+    : '尚无扫描快照'
+  element<HTMLButtonElement>('export-snapshot-coal').disabled = !batch
+  element<HTMLButtonElement>('show-snapshot').disabled = !batch
   for (const id of ['preview-radar', 'overlap-a', 'overlap-b']) {
     const select = element<HTMLSelectElement>(id)
+    select.disabled = !batch
     select.replaceChildren()
     if (id === 'preview-radar') select.add(new Option('全部雷达', ''))
-    for (const result of batch.results) select.add(new Option(`雷达 ${result.radar.id} · ${result.points.length} 点`, String(result.radar.id)))
-    if (id === 'overlap-b' && batch.results.length > 1) select.selectedIndex = 1
+    for (const result of batch?.results ?? []) select.add(new Option(`雷达 ${result.radar.id} · ${result.points.length} 点`, String(result.radar.id)))
+    if (id === 'overlap-b' && select.options.length > 1) select.selectedIndex = 1
   }
-  element('overlap-result').textContent = '选择两台雷达并计算双向重叠。'
+  element('overlap-result').textContent = batch ? '选择两台雷达并计算双向重叠。' : '先生成扫描快照'
   element('overlap-graph').textContent = ''
   element('station-reference').textContent = ''
-  previewBatch()
+  element('registration-error').textContent = ''
 }
 function previewBatch(): void {
-  if (!retainedBatch) return
-  endStroke()
+  if (!yard.retainedBatch) return
+  cancelRadarPlacement()
+  element('radar-properties').hidden = true
   hover = null
   from = null
-  scene.setBrush(null, brush.radius, brush.mode)
-  viewingSnapshot = true
+  yard.viewingSnapshot = true
   radarVisuals.setReferenceVisible(false)
-  element('view-mode').textContent = `正在查看冻结快照 ${retainedBatch.id}（编辑请返回当前煤堆）`
-  radarVisuals.update(retainedBatch.results.map(result => result.radar))
-  scene.setHeightField(retainedBatch.field)
+  element('view-mode').textContent = `正在查看冻结快照 ${yard.retainedBatch.id}（编辑请返回当前煤堆）`
+  radarVisuals.update(yard.retainedBatch.results.map(result => result.radar), undefined, yard.footprint)
+  scene.setHeightField(yard.retainedBatch.field, { showFlatGround: yard === stripYard })
   const selected = element<HTMLSelectElement>('preview-radar').value
-  radarVisuals.setPreview(retainedBatch.results.filter(result => !selected || result.radar.id === Number(selected)).map(result => ({ points: result.points, color: result.radar.color })))
+  radarVisuals.setPreview(yard.retainedBatch.results.filter(result => !selected || result.radar.id === Number(selected)).map(result => ({ points: result.points, color: result.radar.color })))
   updateStatistics()
 }
+element('show-snapshot').addEventListener('click', previewBatch)
 element('preview-radar').addEventListener('change', previewBatch)
 function selectedPair() {
-  if (!retainedBatch) return null
-  const a = retainedBatch.results.find(result => result.radar.id === Number(element<HTMLSelectElement>('overlap-a').value))
-  const b = retainedBatch.results.find(result => result.radar.id === Number(element<HTMLSelectElement>('overlap-b').value))
+  if (!yard.retainedBatch) return null
+  const a = yard.retainedBatch.results.find(result => result.radar.id === Number(element<HTMLSelectElement>('overlap-a').value))
+  const b = yard.retainedBatch.results.find(result => result.radar.id === Number(element<HTMLSelectElement>('overlap-b').value))
   const input = element<HTMLInputElement>('overlap-threshold')
   if (!a || !b || a === b || !input.validity.valid || !Number.isFinite(input.valueAsNumber)) { element('overlap-result').textContent = '请选择不同雷达和有效距离阈值。'; return null }
   return { a, b, threshold: input.valueAsNumber }
@@ -673,18 +779,18 @@ element('analyze-overlap').addEventListener('click', () => {
   const { a, b, threshold } = pair
   const overlap = overlapPoints(a.points, b.points, threshold)
   const ratioLabel = (matched: number, total: number, ratio: number) => total ? `${matched}/${total} = ${(ratio * 100).toFixed(2)}%` : '0/0（无有效点）'
-  element('overlap-result').textContent = `快照 ${retainedBatch!.id}\n阈值 ${threshold} m；点到点最近邻\nA(${a.radar.id})→B(${b.radar.id})：${ratioLabel(overlap.matchedA, overlap.countA, overlap.ratioA)}\nB→A：${ratioLabel(overlap.matchedB, overlap.countB, overlap.ratioB)}\nA / B 采样：旋转 ${a.radar.spinStep}° / ${b.radar.spinStep}°，云台 ${a.radar.gimbalStep}° / ${b.radar.gimbalStep}°，激光线数 ${a.radar.beamCount} / ${b.radar.beamCount}，原生垂直视场 ${a.radar.beamMin}°～${a.radar.beamMax}° / ${b.radar.beamMin}°～${b.radar.beamMax}°`
+  element('overlap-result').textContent = `快照 ${yard.retainedBatch!.id}\n阈值 ${threshold} m；点到点最近邻\nA(${a.radar.id})→B(${b.radar.id})：${ratioLabel(overlap.matchedA, overlap.countA, overlap.ratioA)}\nB→A：${ratioLabel(overlap.matchedB, overlap.countB, overlap.ratioB)}\nA / B 采样：旋转 ${a.radar.spinStep}° / ${b.radar.spinStep}°，云台 ${a.radar.gimbalStep}° / ${b.radar.gimbalStep}°，激光线数 ${a.radar.beamCount} / ${b.radar.beamCount}，原生垂直视场 ${a.radar.beamMin}°～${a.radar.beamMax}° / ${b.radar.beamMin}°～${b.radar.beamMax}°`
   const transform = stationTransform(b.radar, a.radar)
   element('station-reference').textContent = `已知固定站位变换 B→A\n绕 Z 旋转 ${transform.yaw.toFixed(4)}°\n平移 (${transform.translation.x.toFixed(4)}, ${transform.translation.y.toFixed(4)}, ${transform.translation.z.toFixed(4)}) m\np_A = Rz(角度) · p_B + 平移`
   endStroke()
   hover = null
   from = null
   scene.setBrush(null, brush.radius, brush.mode)
-  viewingSnapshot = true
+  yard.viewingSnapshot = true
   radarVisuals.setReferenceVisible(false)
-  element('view-mode').textContent = `正在查看冻结快照 ${retainedBatch!.id} 的共同可见点`
-  radarVisuals.update(retainedBatch!.results.map(result => result.radar))
-  scene.setHeightField(retainedBatch!.field)
+  element('view-mode').textContent = `正在查看冻结快照 ${yard.retainedBatch!.id} 的共同可见点`
+  radarVisuals.update(yard.retainedBatch!.results.map(result => result.radar), undefined, yard.footprint)
+  scene.setHeightField(yard.retainedBatch!.field, { showFlatGround: yard === stripYard })
   radarVisuals.setPreview([{ points: overlap.commonA, color: a.radar.color }, { points: overlap.commonB, color: b.radar.color }])
   updateStatistics()
 })
@@ -697,8 +803,8 @@ element('compare-registration').addEventListener('click', () => {
   element('registration-error').textContent = `B→A 旋转误差 ${error.rotationDeg.toFixed(4)}°；平移误差 ${error.translationMeters.toFixed(4)} m`
 })
 element('overlap-graph-button').addEventListener('click', async () => {
-  if (!retainedBatch) return
-  const batch = retainedBatch
+  if (!yard.retainedBatch) return
+  const batch = yard.retainedBatch
   const threshold = element<HTMLInputElement>('overlap-threshold').valueAsNumber
   if (!Number.isFinite(threshold) || threshold < 0) return
   const graph = new Map<number, number[]>(batch.results.map(result => [result.radar.id, []]))
@@ -710,7 +816,7 @@ element('overlap-graph-button').addEventListener('click', async () => {
     lines.push(`${a.radar.id} ↔ ${b.radar.id}：${(overlap.ratioA * 100).toFixed(1)}% / ${(overlap.ratioB * 100).toFixed(1)}%`)
     element('overlap-graph').textContent = `阈值 ${threshold} m，至少一个双向匹配即连边\n${lines.join('\n')}`
     await new Promise(resolve => setTimeout(resolve, 0))
-    if (retainedBatch !== batch) return
+    if (yard.retainedBatch !== batch) return
   }
   const seen = new Set<number>()
   const visit = (id: number) => { if (seen.has(id)) return; seen.add(id); for (const next of graph.get(id)!) visit(next) }

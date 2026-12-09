@@ -1,6 +1,7 @@
 import { Ray, Vector3 } from 'three'
 import { HeightField } from './HeightField'
 import { WALL_HEIGHT, YARD_RADIUS } from './CircularYard'
+import { CIRCULAR_FOOTPRINT, containsPoint, rayExitDistance, type YardFootprint } from './YardFootprint'
 
 export interface RadarConfig {
   id: number
@@ -87,11 +88,11 @@ export function elevationBounds(field: HeightField, radar: RadarConfig): [number
   }
   return Number.isFinite(low) ? [Math.max(-89.9, low - 0.5), Math.min(89.9, high + 0.5)] : null
 }
-export function scanRadar(field: HeightField, radar: RadarConfig): ScanPoint[] {
+export function scanRadar(field: HeightField, radar: RadarConfig, footprint: YardFootprint = CIRCULAR_FOOTPRINT): ScanPoint[] {
   if (radar.beamMin !== undefined) {
     const points: ScanPoint[] = []
-    for (const ray of cumulativeRays(radar)) {
-      const point = firstCoalHit(field, ray, radar.minRange, radar.maxRange)
+    for (const ray of cumulativeRays(radar, footprint)) {
+      const point = firstCoalHit(field, ray, radar.minRange, radar.maxRange, footprint)
       if (point) points.push(point)
     }
     return points
@@ -110,13 +111,13 @@ export function scanRadar(field: HeightField, radar: RadarConfig): ScanPoint[] {
     for (let step = 0; step <= steps; step++) {
       const elevation = (bounds[0] + (bounds[1] - bounds[0]) * step / steps) * radians
       const ray = new Ray(origin, new Vector3(Math.cos(azimuth) * Math.cos(elevation), Math.sin(azimuth) * Math.cos(elevation), Math.sin(elevation)))
-      const point = firstCoalHit(field, ray)
+      const point = firstCoalHit(field, ray, 0, Infinity, footprint)
       if (point) points.push(point)
     }
   }
   return points
 }
-export function firstCoalHit(field: HeightField, ray: Ray, minRange = 0, maxRange = Infinity): ScanPoint | null {
+export function firstCoalHit(field: HeightField, ray: Ray, minRange = 0, maxRange = Infinity, footprint: YardFootprint = CIRCULAR_FOOTPRINT): ScanPoint | null {
   // 外部传入的近似正交射线也采用相同清理规则，原始射线对象保持不变。
   if (['x', 'y', 'z'].some(axis => {
     const value = ray.direction[axis as 'x' | 'y' | 'z']
@@ -128,17 +129,7 @@ export function firstCoalHit(field: HeightField, ray: Ray, minRange = 0, maxRang
   }
   const { origin: o, direction: d } = ray
   const horizontal = d.x * d.x + d.y * d.y
-  // 墙体始终完整；圆内起点取正向出圆根，竖直射线不使用圆柱除法。
-  let limit = maxRange
-  if (horizontal > 1e-16) {
-    const projection = o.x * d.x + o.y * d.y
-    const discriminant = projection * projection - horizontal * (o.x * o.x + o.y * o.y - YARD_RADIUS ** 2)
-    if (discriminant < -1e-8) return null
-    const exit = (-projection + Math.sqrt(Math.max(0, discriminant))) / horizontal
-    if (exit <= 1e-7) return null
-    // 出圆后不再可能命中场内煤面；墙高以内的出圆交点是实体遮挡。
-    limit = Math.min(limit, exit)
-  } else if (o.x * o.x + o.y * o.y > YARD_RADIUS ** 2 + 1e-7) return null
+  let limit = Math.min(maxRange, rayExitDistance(footprint, o, d))
   if (d.z < 0) limit = Math.min(limit, -o.z / d.z)
   if (limit <= 1e-7 || !Number.isFinite(limit) && horizontal < 1e-16) return null
   if (horizontal === 0) return verticalCoalHit(field, ray, minRange, limit)
@@ -146,6 +137,13 @@ export function firstCoalHit(field: HeightField, ray: Ray, minRange = 0, maxRang
   const initial = ray.at(1e-6, new Vector3())
   let col = Math.floor((initial.x - field.originX) / cellSize)
   let row = Math.floor((initial.y - field.originY) / cellSize)
+  const onXGrid = d.x === 0 && Math.abs((o.x - field.originX) / cellSize - Math.round((o.x - field.originX) / cellSize)) < 1e-10
+  const onYGrid = d.y === 0 && Math.abs((o.y - field.originY) / cellSize - Math.round((o.y - field.originY) / cellSize)) < 1e-10
+  const onMaxX = onXGrid && col === field.cols - 1
+  const onMaxY = onYGrid && row === field.rows - 1
+  // 沿网格最大边界行进时，只检查紧邻边界的内侧网格。
+  if (onMaxX) col -= 1
+  if (onMaxY) row -= 1
   const stepX = d.x >= 0 ? 1 : -1
   const stepY = d.y >= 0 ? 1 : -1
   const deltaX = Math.abs(cellSize / d.x)
@@ -153,14 +151,12 @@ export function firstCoalHit(field: HeightField, ray: Ray, minRange = 0, maxRang
   let nextX = Math.abs(d.x) < 1e-12 ? Infinity : (field.xAt(col + (stepX > 0 ? 1 : 0)) - o.x) / d.x
   let nextY = Math.abs(d.y) < 1e-12 ? Infinity : (field.yAt(row + (stepY > 0 ? 1 : 0)) - o.y) / d.y
   const a = new Vector3(), b = new Vector3(), c = new Vector3(), hit = new Vector3()
-  const onXGrid = d.x === 0 && Math.abs((o.x - field.originX) / cellSize - Math.round((o.x - field.originX) / cellSize)) < 1e-10
-  const onYGrid = d.y === 0 && Math.abs((o.y - field.originY) / cellSize - Math.round((o.y - field.originY) / cellSize)) < 1e-10
   let entered = 0
   while (entered <= limit && row >= 0 && col >= 0 && row < field.rows - 1 && col < field.cols - 1) {
     const cells: [number, number][] = [[row, col]]
     // 正交射线沿共享网格边前进时，合并两侧同一距离区间的三角形，再选择最近首击。
-    if (onXGrid && col > 0) cells.push([row, col - 1])
-    if (onYGrid && row > 0) cells.push([row - 1, col])
+    if (onXGrid && !onMaxX && col > 0) cells.push([row, col - 1])
+    if (onYGrid && !onMaxY && row > 0) cells.push([row - 1, col])
     const end = Math.min(nextX, nextY, limit)
     let maxHeight = -Infinity
     for (const [r, column] of cells) {
@@ -215,10 +211,10 @@ export function createRadar(id: number, x: number, y: number, placement: 'roof' 
     startAngle: 45, endAngle: 135, lineSpacing: 3, color: `hsl(${(id * 137.508 + 20) % 360}, 85%, 65%)` }
 }
 
-export function validateRadar(radar: RadarConfig): void {
+export function validateRadar(radar: RadarConfig, footprint: YardFootprint = CIRCULAR_FOOTPRINT): void {
   const position = radarPosition(radar)
   if (![position.x, position.y, position.z, radarYaw(radar), radar.roll, radar.beamMin, radar.beamMax, radar.beamCount, radar.spinStep, radar.gimbalStart, radar.gimbalSweep, radar.gimbalStep, radar.minRange, radar.maxRange].every(Number.isFinite)) throw new Error('雷达参数必须是有限数值。')
-  if (Math.hypot(position.x, position.y) > YARD_RADIUS + 1e-6 || position.z <= 0) throw new Error('雷达须在圆场投影内，高度必须大于零。')
+  if (!containsPoint(footprint, position.x, position.y, 1e-6) || position.z <= 0) throw new Error('雷达须在当前场地投影内，高度必须大于零。')
   if (radar.beamMin! < -90 || radar.beamMax! > 90 || radar.beamMin! > radar.beamMax!) throw new Error('原竖直视场须为 −90° 至 90° 的有序范围。')
   if (!Number.isInteger(radar.beamCount) || radar.beamCount! < 1 || radar.beamCount! > 256) throw new Error('线束数量须为 1–256 的整数。')
   if (radar.spinStep! < 0.1 || radar.spinStep! > 360 || radar.gimbalStep! < 0.1 || radar.gimbalStep! > 360 || radar.gimbalSweep! < 0 || radar.gimbalSweep! > 360) throw new Error('采样角间隔至少 0.1°，云台累计转角须为 0°–360°。')
@@ -253,13 +249,13 @@ export function physicalDirection(radar: RadarConfig, beam: number, spin: number
   return direction.normalize()
 }
 
-export function rayCount(radar: RadarConfig): number {
-  validateRadar(radar)
+export function rayCount(radar: RadarConfig, footprint: YardFootprint = CIRCULAR_FOOTPRINT): number {
+  validateRadar(radar, footprint)
   return gimbalAngles(radar).length * radar.beamCount! * spinAngles(radar).length
 }
 
-export function* cumulativeRays(radar: RadarConfig): Generator<Ray> {
-  validateRadar(radar)
+export function* cumulativeRays(radar: RadarConfig, footprint: YardFootprint = CIRCULAR_FOOTPRINT): Generator<Ray> {
+  validateRadar(radar, footprint)
   const origin = radarPosition(radar)
   const spins = spinAngles(radar)
   for (const gimbal of gimbalAngles(radar)) for (let beam = 0; beam < radar.beamCount!; beam++) {
@@ -318,12 +314,12 @@ export function alignStation(radar: RadarConfig): void {
   radar.gimbalStart = -radar.gimbalSweep! / 2
 }
 
-export function copyRadarAt(source: RadarConfig, id: number, x: number, y: number): RadarConfig {
+export function copyRadarAt(source: RadarConfig, id: number, x: number, y: number, footprint: YardFootprint = CIRCULAR_FOOTPRINT): RadarConfig {
   if (source.id === id) throw new Error('复制雷达必须使用独立编号。')
   const identity = createRadar(id, x, y, source.placement)
   // 复制已应用的扫描参数，仅替换身份和站位；朝向和对称云台起点按新位置重建。
   const copy = { ...identity, ...source, id, color: identity.color, x, y }
   alignStation(copy)
-  validateRadar(copy)
+  validateRadar(copy, footprint)
   return copy
 }

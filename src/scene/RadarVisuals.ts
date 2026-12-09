@@ -1,7 +1,7 @@
 import * as THREE from 'three'
 import type { RadarConfig, ScanPoint } from '../simulation/RadarSimulation'
 import { gimbalAngles, spinAngles, physicalDirection, radarDirection, radarPosition } from '../simulation/RadarSimulation'
-import { YARD_RADIUS } from '../simulation/CircularYard'
+import { CIRCULAR_FOOTPRINT, containsPoint, rayExitDistance, type YardFootprint } from '../simulation/YardFootprint'
 
 export function directionBins(radar: RadarConfig): boolean[] {
   const bins = Array<boolean>(180).fill(false)
@@ -26,7 +26,7 @@ export function directionBins(radar: RadarConfig): boolean[] {
   return bins
 }
 
-export function floorReachPoints(radar: RadarConfig): ScanPoint[] {
+export function floorReachPoints(radar: RadarConfig, footprint: YardFootprint = CIRCULAR_FOOTPRINT): ScanPoint[] {
   if (radar.beamMin === undefined) return []
   const indices = (count: number, cap: number) => Array.from({ length: Math.min(count, cap) }, (_, i) => count <= cap ? i : Math.round(i * (count - 1) / (cap - 1)))
   const gimbals = gimbalAngles(radar), spins = spinAngles(radar), origin = radarPosition(radar)
@@ -39,7 +39,7 @@ export function floorReachPoints(radar: RadarConfig): ScanPoint[] {
     const distance = -origin.z / direction.z
     if (!Number.isFinite(distance) || distance < radar.minRange! || distance > radar.maxRange! + 1e-7) continue
     const x = origin.x + direction.x * distance, y = origin.y + direction.y * distance
-    if (x * x + y * y <= YARD_RADIUS ** 2 + 1e-7) points.push({ x, y, z: 0 })
+    if (containsPoint(footprint, x, y)) points.push({ x, y, z: 0 })
   }
   return points
 }
@@ -80,7 +80,7 @@ export class RadarVisuals {
     this.preview.renderOrder = 9
   }
   setReferenceVisible(visible: boolean): void { this.sectors.visible = visible }
-  update(radars: readonly RadarConfig[], selectedId?: number): void {
+  update(radars: readonly RadarConfig[], selectedId?: number, footprint: YardFootprint = CIRCULAR_FOOTPRINT): void {
     this.clear(this.markers)
     this.clear(this.sectors)
     for (const radar of radars) {
@@ -93,7 +93,7 @@ export class RadarVisuals {
       this.markers.add(marker)
       const stem = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(origin.x, origin.y, 0), origin]), new THREE.LineBasicMaterial({ color: radar.color, transparent: true, opacity: 0.55 }))
       this.sectors.add(stem)
-      const samples = floorReachPoints(radar)
+      const samples = floorReachPoints(radar, footprint)
       const bins = new Map<number, { min: number; max: number }>()
       for (const point of samples) {
         const dx = point.x - origin.x, dy = point.y - origin.y
@@ -106,8 +106,7 @@ export class RadarVisuals {
       const projected = (bin: number, radius: number) => {
         const angle = (bin + 0.5) * Math.PI / 90
         const dx = Math.cos(angle), dy = Math.sin(angle)
-        const projection = origin.x * dx + origin.y * dy
-        const yardLimit = -projection + Math.sqrt(Math.max(0, projection ** 2 + YARD_RADIUS ** 2 - origin.x ** 2 - origin.y ** 2))
+        const yardLimit = Math.max(0, rayExitDistance(footprint, origin, { x: dx, y: dy }))
         const rangeLimit = Math.sqrt(Math.max(0, radar.maxRange! ** 2 - origin.z ** 2))
         const bounded = Math.min(radius, yardLimit, rangeLimit)
         return [origin.x + dx * bounded, origin.y + dy * bounded, 0.12]

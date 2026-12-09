@@ -24,14 +24,17 @@ export class SceneController {
   private pointCloud: THREE.Points | null = null
   private coalMesh: THREE.Mesh | null = null
   private coalMaterial: THREE.ShaderMaterial | null = null
+  private flatGround: ReturnType<typeof createFlatGround> | null = null
   private brushOverlay: THREE.Group
   private generatedGroup = new THREE.Group()
   private generatedPoints: THREE.Points | null = null
   private field: HeightField | null = null
   private animationFrame = 0
   private cameraAxes: CameraAxes | null = null
+  private context?: SceneContext
+  private readonly grid = new THREE.GridHelper(200, 100, '#39443b', '#252d27')
 
-  constructor(container: HTMLElement, private readonly context?: SceneContext) {
+  constructor(container: HTMLElement, context?: SceneContext) {
     this.canvas = document.createElement('canvas')
     this.canvas.className = 'scene-canvas'
     container.append(this.canvas)
@@ -40,7 +43,6 @@ export class SceneController {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping
     this.renderer.toneMappingExposure = 1.05
-    this.scene.background = new THREE.Color(context?.background ?? '#111612')
     this.scene.fog = new THREE.FogExp2('#111612', 0.0025)
 
     this.camera.up.set(0, 0, 1)
@@ -64,17 +66,12 @@ export class SceneController {
     sun.position.set(-30, -25, 55)
     this.scene.add(sun)
 
-    if (context) {
-      this.scene.add(context.object)
-    } else {
-      const grid = new THREE.GridHelper(200, 100, '#39443b', '#252d27')
-      grid.rotation.x = Math.PI / 2
-      grid.position.z = -0.03
-      const gridMaterial = grid.material as THREE.LineBasicMaterial
-      gridMaterial.transparent = true
-      gridMaterial.opacity = 0.36
-      this.scene.add(grid)
-    }
+    this.grid.rotation.x = Math.PI / 2
+    this.grid.position.z = -0.03
+    this.grid.material.transparent = true
+    this.grid.material.opacity = 0.36
+    this.scene.add(this.grid)
+    this.setContext(context)
 
     this.brushOverlay = this.createBrushOverlay()
     this.scene.add(this.brushOverlay)
@@ -85,6 +82,14 @@ export class SceneController {
     this.canvas.addEventListener('contextmenu', (event) => event.preventDefault())
     this.resize()
     this.animate()
+  }
+
+  setContext(context?: SceneContext): void {
+    if (this.context) this.scene.remove(this.context.object)
+    this.context = context
+    if (context) this.scene.add(context.object)
+    this.grid.visible = !context
+    this.scene.background = new THREE.Color(context?.background ?? '#111612')
   }
 
   setPointCloud(data: PointCloudData): void {
@@ -106,7 +111,8 @@ export class SceneController {
     this.scene.add(this.pointCloud)
   }
 
-  setHeightField(field: HeightField): void {
+  setHeightField(field: HeightField, { showFlatGround = false } = {}): void {
+    this.clearFlatGround()
     this.field = field
     if (this.coalMesh) {
       this.scene.remove(this.coalMesh)
@@ -118,6 +124,10 @@ export class SceneController {
     this.coalMesh = new THREE.Mesh(geometry, this.coalMaterial)
     this.coalMesh.renderOrder = 1
     this.scene.add(this.coalMesh)
+    if (showFlatGround) {
+      this.flatGround = createFlatGround(field)
+      this.scene.add(this.flatGround.surface)
+    }
   }
 
   updateCoalMesh(): void {
@@ -186,32 +196,34 @@ export class SceneController {
     }
   }
 
-  fitToField(field: HeightField, circularView?: { outerRadius: number; topDown: boolean }): void {
+  fitToField(field: HeightField, { outerRadius, topDown = false }: { outerRadius?: number; topDown?: boolean } = {}): void {
     const width = (field.cols - 1) * field.cellSize
     const height = (field.rows - 1) * field.cellSize
     const size = Math.max(width, height, 10)
     const center = new THREE.Vector3(field.originX + width / 2, field.originY + height / 2, 0)
-    if (circularView) center.z = circularView.topDown ? 0 : 5
+    if (outerRadius && !topDown) center.z = 5
     this.controls.target.copy(center)
-    if (circularView) {
-      const distance = circularView.outerRadius * 2.72 / Math.min(1, this.camera.aspect)
-      const direction = circularView.topDown
+    this.camera.zoom = this.flatGround && !topDown ? Math.min(1, this.camera.aspect / 1.25) : 1
+    if (outerRadius) {
+      const distance = outerRadius * 2.72 / Math.min(1, this.camera.aspect)
+      const direction = topDown
         ? new THREE.Vector3(0, -0.001, 1)
         : new THREE.Vector3(0.29, -0.63, 0.72)
       this.camera.position.copy(center).addScaledVector(direction.normalize(), distance)
+    } else if (topDown) {
+      const visibleHeight = Math.max(height, width / this.camera.aspect)
+      const distance = visibleHeight * 0.62 / Math.tan(this.camera.fov * Math.PI / 360)
+      this.camera.position.set(center.x, center.y - 0.001, distance)
     } else {
       this.camera.position.set(center.x + size * 0.55, center.y - size * 0.78, size * 0.62)
     }
     const cameraDistance = this.camera.position.distanceTo(center)
-    this.camera.near = circularView ? cameraDistance / 200 : Math.max(0.02, size / 2_000)
+    this.camera.near = outerRadius ? cameraDistance / 200 : Math.max(0.02, size / 2_000)
     this.camera.far = Math.max(500, size * 12, cameraDistance * 2)
     this.camera.updateProjectionMatrix()
     this.controls.update()
-    const grid = this.scene.children.find((child) => child instanceof THREE.GridHelper)
-    if (grid) {
-      grid.position.set(center.x, center.y, -0.03)
-      grid.scale.setScalar(Math.max(1, size / 100))
-    }
+    this.grid.position.set(center.x, center.y, this.flatGround ? -0.3 : -0.03)
+    this.grid.scale.setScalar(Math.max(1, size / 100))
   }
 
   setGridPreview(points: readonly (GridPointReplacement | GridPointAddition)[]): void {
@@ -250,7 +262,20 @@ export class SceneController {
     this.resizeObserver.disconnect()
     this.cameraAxes?.element.remove()
     this.controls.dispose()
+    this.clearFlatGround()
+    this.grid.dispose()
     this.renderer.dispose()
+  }
+
+  private clearFlatGround(): void {
+    if (!this.flatGround) return
+    const { surface, outline } = this.flatGround
+    this.scene.remove(surface)
+    surface.geometry.dispose()
+    surface.material.dispose()
+    outline.geometry.dispose()
+    outline.material.dispose()
+    this.flatGround = null
   }
 
   private createBrushOverlay(): THREE.Group {
@@ -289,6 +314,26 @@ export class SceneController {
     this.cameraAxes?.update(this.camera)
     this.renderer.render(this.scene, this.camera)
   }
+}
+
+function createFlatGround(field: HeightField) {
+  const width = (field.cols - 1) * field.cellSize
+  const depth = (field.rows - 1) * field.cellSize
+  const geometry = new THREE.PlaneGeometry(width, depth)
+  const surface = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({
+    color: '#45594d',
+    side: THREE.DoubleSide,
+    polygonOffset: true,
+    polygonOffsetFactor: 1,
+    polygonOffsetUnits: 1,
+  }))
+  surface.position.set(field.originX + width / 2, field.originY + depth / 2, field.ground[0])
+  const outline = new THREE.LineSegments(
+    new THREE.EdgesGeometry(geometry),
+    new THREE.LineBasicMaterial({ color: '#a2b49a' }),
+  )
+  surface.add(outline)
+  return { surface, outline }
 }
 
 function createHeightFieldGeometry(field: HeightField): THREE.BufferGeometry {

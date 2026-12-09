@@ -6,7 +6,7 @@ import { buildGroundGrid } from './simulation/GroundGridBuilder'
 import { applyBrushStroke } from './simulation/BrushEngine'
 import { calculateCoalStatistics } from './simulation/VolumeCalculator'
 import { buildGridAlignedReplacements } from './simulation/GridAlignedPointCloud'
-import { HeightField } from './simulation/HeightField'
+import { createStripYard, STRIP_CELL_SIZE, STRIP_LENGTH, STRIP_WIDTH } from './simulation/StripYard'
 import { SceneController } from './scene/SceneController'
 
 const app = document.querySelector<HTMLDivElement>('#app')!
@@ -19,8 +19,8 @@ app.innerHTML = `
         <div><b>CoalForm</b><span>三维煤场仿真台</span></div>
       </div>
       <div class="workspace-header">
-        <a class="workspace-link" href="./circular-yard.html">圆形料场 <span aria-hidden="true">↗</span></a>
-        <div class="scene-status"><span class="status-dot"></span><span id="scene-status">等待导入点云</span></div>
+        <a class="workspace-link" href="./circular-yard.html">雷达布设 <span aria-hidden="true">↗</span></a>
+        <div class="scene-status"><span class="status-dot"></span><span id="scene-status">默认条形场地 · 可编辑</span></div>
       </div>
       <div class="topbar-help"><kbd>中键</kbd> 平移 <kbd>右键</kbd> 旋转 <kbd>滚轮</kbd> 缩放</div>
     </header>
@@ -34,15 +34,15 @@ app.innerHTML = `
       <div class="panel-scroll">
         <section class="tab-panel is-active" data-panel="edit">
           <div class="section upload-section">
-            <div class="section-heading"><span>01</span><div><h2>场地模板</h2><p>只读点云 · PLY</p></div></div>
+            <div class="section-heading"><span>01</span><div><h2>场地模板</h2><p>内置场地 · PLY 导入</p></div></div>
             <label class="upload-zone" id="upload-zone">
               <input id="file-input" type="file" accept=".ply" hidden>
               <span class="upload-icon">↥</span>
               <span><b>导入 PLY 点云</b><small>点击选择或拖放文件到这里</small></span>
             </label>
             <div class="file-card" id="file-card">
-              <span class="file-glyph">PLY</span>
-              <span><b id="file-name">尚未载入</b><small id="file-meta">等待点云文件</small></span>
+              <span class="file-glyph" id="file-glyph">内置</span>
+              <span><b id="file-name">默认条形场地</b><small id="file-meta">${STRIP_LENGTH} × ${STRIP_WIDTH} m · ${STRIP_CELL_SIZE} m 网格</small></span>
             </div>
           </div>
 
@@ -78,7 +78,7 @@ app.innerHTML = `
               <div><span>源文件点数</span><b id="source-point-count">—</b></div>
               <div><span>输出点数</span><b id="output-point-count">—</b></div>
             </div>
-            <div class="grid-analysis" id="grid-analysis">扫描网格将在生成时自动分析</div>
+            <div class="grid-analysis" id="grid-analysis">导入 PLY 后可生成覆盖点</div>
           </div>
 
           <div class="section">
@@ -115,7 +115,7 @@ app.innerHTML = `
   <dialog id="clear-dialog">
     <form method="dialog">
       <div class="dialog-icon">!</div><h2>清空所有动态煤堆？</h2>
-      <p>固定场地点云不会受影响，但当前煤层编辑无法恢复。</p>
+      <p>当前煤层编辑清空后无法恢复。</p>
       <div><button value="cancel">取消</button><button value="confirm" class="confirm-clear">确认清空</button></div>
     </form>
   </dialog>
@@ -124,7 +124,7 @@ app.innerHTML = `
 
 const scene = new SceneController(element('viewport'))
 scene.enableCameraAxes(element('viewport'))
-let field: HeightField | null = null
+let field = createStripYard()
 let sourcePointCloud: PointCloudData | null = null
 let gridResult: GridReplacementResult | null = null
 let density = 0.85
@@ -147,6 +147,8 @@ setupFileImport()
 setupGridExportControls()
 setupPointerEditing()
 setupClearDialog()
+scene.setHeightField(field, { showFlatGround: true })
+scene.fitToField(field)
 requestAnimationFrame(paintLoop)
 
 function element<T extends HTMLElement = HTMLElement>(id: string): T {
@@ -240,7 +242,7 @@ function setupPointerEditing(): void {
     }
   })
   canvas.addEventListener('pointerdown', (event) => {
-    if (event.button !== 0 || !field) return
+    if (event.button !== 0) return
     const hit = scene.pick(event.clientX, event.clientY)
     if (!hit) return
     event.preventDefault()
@@ -274,18 +276,18 @@ function setupPointerEditing(): void {
 function setupClearDialog(): void {
   const dialog = element<HTMLDialogElement>('clear-dialog')
   element('clear-coal').addEventListener('click', () => {
-    if (!field || calculateCoalStatistics(field, density).activeCells === 0) return showToast('当前没有可清空的动态煤堆')
+    if (calculateCoalStatistics(field, density).activeCells === 0) return showToast('当前没有可清空的动态煤堆')
     dialog.showModal()
   })
   dialog.addEventListener('close', () => {
-    if (dialog.returnValue !== 'confirm' || !field) return
+    if (dialog.returnValue !== 'confirm') return
     field.clearCoal()
     gridResult = null
     scene.updateCoalMesh()
     scene.setGridPreview([])
     updateStatistics()
     updateGridResult()
-    showToast('动态煤堆已清空，场地点云保持不变')
+    showToast('动态煤堆已清空')
   })
 }
 
@@ -304,7 +306,11 @@ async function loadUserFile(file: File): Promise<void> {
 async function acceptPointCloud(data: PointCloudData): Promise<void> {
   element('scene-status').textContent = '正在构建地面高度网格'
   await new Promise((resolve) => setTimeout(resolve, 20))
-  const result = buildGroundGrid(data.positions, 0.5)
+  const result = buildGroundGrid(data.positions, STRIP_CELL_SIZE)
+  painting = false
+  hoverPoint = null
+  lastPaintPoint = null
+  scene.setBrush(null, brush.radius, brush.mode)
   field = result.field
   sourcePointCloud = data
   gridResult = null
@@ -314,11 +320,13 @@ async function acceptPointCloud(data: PointCloudData): Promise<void> {
   const width = (field.cols - 1) * field.cellSize
   const height = (field.rows - 1) * field.cellSize
   scene.setGridPreview([])
+  element('file-glyph').textContent = 'PLY'
   element('file-name').textContent = data.sourceName
   element('file-meta').textContent = `${data.pointCount.toLocaleString()} 点 · ${width.toFixed(1)} × ${height.toFixed(1)} m · 网格 ${field.cols} × ${field.rows}`
   element('scene-status').textContent = `场景就绪 · ${result.effectiveCellSize.toFixed(2)} m 网格`
   element('source-point-count').textContent = data.pointCount.toLocaleString()
   element('output-point-count').textContent = data.pointCount.toLocaleString()
+  element('grid-analysis').textContent = '扫描网格将在生成时自动分析'
   updateStatistics()
   updateGridResult()
   showToast(`已载入 ${data.pointCount.toLocaleString()} 个场地点`)
@@ -326,7 +334,7 @@ async function acceptPointCloud(data: PointCloudData): Promise<void> {
 
 function paintLoop(time: number): void {
   requestAnimationFrame(paintLoop)
-  if (!painting || !hoverPoint || !lastPaintPoint || !field) return
+  if (!painting || !hoverPoint || !lastPaintPoint) return
   const current = { x: hoverPoint.x, y: hoverPoint.y }
   const deltaSeconds = Math.min(0.08, Math.max(0.008, (time - lastPaintTime) / 1000))
   applyBrushStroke(field, lastPaintPoint, current, deltaSeconds, brush)
@@ -341,14 +349,14 @@ function paintLoop(time: number): void {
 }
 
 function generateGridPointCloud(): void {
-  if (!field || !sourcePointCloud) return showToast('请先载入场地点云', true)
+  if (!sourcePointCloud) return showToast('请先载入场地点云', true)
   const stats = calculateCoalStatistics(field, density)
   if (stats.activeCells === 0) return showToast('请先使用倒煤工具创建煤堆', true)
   const button = element<HTMLButtonElement>('generate-grid')
   button.disabled = true
   button.innerHTML = '<span class="mini-spinner"></span> 正在匹配源网格…'
   setTimeout(() => {
-    gridResult = buildGridAlignedReplacements(sourcePointCloud!, field!, {
+    gridResult = buildGridAlignedReplacements(sourcePointCloud!, field, {
       groundTolerance,
       preserveSourceZResidual,
       transitionCells,
@@ -375,7 +383,6 @@ function exportGridPointCloud(): void {
 }
 
 function updateStatistics(): void {
-  if (!field) return
   const stats = calculateCoalStatistics(field, density)
   element('stat-volume').textContent = stats.volume.toLocaleString(undefined, { maximumFractionDigits: 1 })
   element('stat-mass').textContent = stats.mass.toLocaleString(undefined, { maximumFractionDigits: 1 })
@@ -447,7 +454,7 @@ function showToast(message: string, isError = false): void {
 
 function handleError(error: unknown): void {
   console.error(error)
-  element('scene-status').textContent = '载入失败'
+  element('scene-status').textContent = sourcePointCloud ? '载入失败' : '导入失败 · 默认条形场地'
   showToast(error instanceof Error ? error.message : '发生未知错误', true)
 }
 

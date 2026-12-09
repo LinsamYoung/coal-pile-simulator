@@ -189,6 +189,11 @@ dialog .confirm-clear { border-color: transparent; background: #db7952; color: #
 .toast.is-error { border-color: rgba(245,138,92,.38); color: #f0aa8b; }
 
 .yard-sidebar { overflow: auto; scrollbar-width: thin; scrollbar-color: #3a433c transparent; }
+.yard-switch { position: sticky; top: 0; z-index: 1; display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin: 20px 20px 0; padding: 4px; border: 1px solid var(--line); border-radius: 7px; background: #131915; }
+.yard-switch button { min-height: 34px; border: 1px solid transparent; border-radius: 4px; background: transparent; color: #b4bfb7; font-size: 12px; cursor: pointer; }
+.yard-switch button:hover { color: #fff; }
+.yard-switch button[aria-pressed='true'] { border-color: #444f36; background: #2a3322; color: #e2eea4; }
+.yard-dimensions[hidden] { display: none; }
 .yard-dimensions { display: grid; gap: 1px; margin: 0 0 18px; overflow: hidden; border: 1px solid #303a32; border-radius: 7px; background: #303a32; }
 .yard-dimensions div { display: flex; justify-content: space-between; gap: 6px; padding: 11px 12px; background: #131915; }
 .yard-dimensions dt { color: #a0aba2; font-size: 11px; }
