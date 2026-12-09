@@ -1,28 +1,29 @@
 import type { ScanPoint, RadarConfig } from '../simulation/RadarSimulation'
-import { radarPosition, radarYaw, scanRadar } from '../simulation/RadarSimulation'
+import { scanRadar } from '../simulation/RadarSimulation'
+import { createRadarFrame } from '../simulation/RadarAnalysis'
 import type { HeightField } from '../simulation/HeightField'
 import type { ScanBatch } from '../simulation/ScanBatch'
 
 export function pointsToPly(points: readonly ScanPoint[], radar?: RadarConfig, snapshotId?: string, stationMetadata?: RadarConfig): Uint8Array<ArrayBuffer> {
-  const origin = radar ? radarPosition(radar) : null
   const station = radar ?? stationMetadata
-  const stationOrigin = station ? radarPosition(station) : null
-  const yaw = station ? (radarYaw(station) % 360) * Math.PI / 180 : 0
-  const cosine = Math.cos(yaw), sine = Math.sin(yaw)
-  const coordinateComment = origin && radar
+  const frame = station ? createRadarFrame(station) : null
+  const coordinateComment = radar
     ? `radar-local right-handed coordinates in meters; origin=radar; ${radar.initialYaw === undefined ? '+X=yard-center' : '+X=initial-yaw'} +Y=left +Z=up`
     : 'yard-centered Z-up coordinates in meters'
-  const stationComment = station && stationOrigin
-    ? `comment radar_id ${station.id}; yard_origin ${stationOrigin.x.toFixed(6)} ${stationOrigin.y.toFixed(6)} ${stationOrigin.z.toFixed(6)}\ncomment initial_yaw_degrees ${radarYaw(station)}; basis_x ${cosine} ${sine} 0; basis_y ${-sine} ${cosine} 0; basis_z 0 0 1\ncomment recipe ${JSON.stringify(station)}\n`
+  const stationComment = station && frame
+    ? `comment radar_id ${station.id}; yard_origin ${frame.origin.x.toFixed(6)} ${frame.origin.y.toFixed(6)} ${frame.origin.z.toFixed(6)}\ncomment initial_yaw_degrees ${frame.yaw}; basis_x ${basisText(frame.basis.x)}; basis_y ${basisText(frame.basis.y)}; basis_z ${basisText(frame.basis.z)}\ncomment recipe ${JSON.stringify(station)}\n`
     : ''
   const header = `ply\nformat ascii 1.0\ncomment ${coordinateComment}\n${stationComment}${snapshotId ? `comment snapshot_id ${snapshotId}\n` : ''}element vertex ${points.length}\nproperty float x\nproperty float y\nproperty float z\nend_header\n`
   const body = points.map(point => {
     // 仅在雷达文件写出时平移、旋转坐标，扫描计算和完整煤面继续使用场地坐标。
-    const dx = origin ? point.x - origin.x : point.x, dy = origin ? point.y - origin.y : point.y
-    const local = origin ? { x: cosine * dx + sine * dy, y: -sine * dx + cosine * dy, z: point.z - origin.z } : point
+    const local = radar && frame ? frame.toLocal(point) : point
     return `${local.x.toFixed(6)} ${local.y.toFixed(6)} ${local.z.toFixed(6)}\n`
   }).join('')
   return new TextEncoder().encode(header + body)
+}
+
+function basisText({ x, y, z }: ScanPoint): string {
+  return `${x} ${y} ${z}`
 }
 
 export function radarFilename(radar: RadarConfig): string {

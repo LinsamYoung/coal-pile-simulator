@@ -31,6 +31,7 @@ export class SceneController {
   private field: HeightField | null = null
   private animationFrame = 0
   private cameraAxes: CameraAxes | null = null
+  private readonly overlayViewUpdates: ((camera: THREE.Camera) => void)[] = []
   private context?: SceneContext
   private readonly grid = new THREE.GridHelper(200, 100, '#39443b', '#252d27')
 
@@ -111,7 +112,7 @@ export class SceneController {
     this.scene.add(this.pointCloud)
   }
 
-  setHeightField(field: HeightField, { showFlatGround = false } = {}): void {
+  setHeightField(field: HeightField, { showFlatGround = false, smoothCoal = false } = {}): void {
     this.clearFlatGround()
     this.field = field
     if (this.coalMesh) {
@@ -120,7 +121,8 @@ export class SceneController {
       this.coalMaterial?.dispose()
     }
     const geometry = createHeightFieldGeometry(field)
-    this.coalMaterial = createCoalMaterial()
+    if (smoothCoal) geometry.computeVertexNormals()
+    this.coalMaterial = createCoalMaterial(smoothCoal)
     this.coalMesh = new THREE.Mesh(geometry, this.coalMaterial)
     this.coalMesh.renderOrder = 1
     this.scene.add(this.coalMesh)
@@ -140,6 +142,7 @@ export class SceneController {
     }
     position.needsUpdate = true
     thickness.needsUpdate = true
+    if (this.coalMesh.geometry.hasAttribute('normal')) this.coalMesh.geometry.computeVertexNormals()
     this.coalMesh.geometry.computeBoundingSphere()
   }
 
@@ -163,8 +166,14 @@ export class SceneController {
     if (!this.cameraAxes) this.cameraAxes = new CameraAxes(container)
   }
 
-  addOverlay(object: THREE.Object3D): void {
+  addOverlay(object: THREE.Object3D, updateView?: (camera: THREE.Camera) => void): void {
     this.scene.add(object)
+    if (updateView) this.overlayViewUpdates.push(updateView)
+  }
+
+  projectPoint(point: THREE.Vector3): THREE.Vector3 {
+    this.camera.updateMatrixWorld()
+    return point.clone().project(this.camera)
   }
 
   pickPlane(clientX: number, clientY: number, height: number): THREE.Vector3 | null {
@@ -312,6 +321,7 @@ export class SceneController {
     this.controls.update()
     this.context?.updateView(this.camera.position)
     this.cameraAxes?.update(this.camera)
+    for (const updateView of this.overlayViewUpdates) updateView(this.camera)
     this.renderer.render(this.scene, this.camera)
   }
 }
@@ -376,24 +386,34 @@ function createHeightFieldGeometry(field: HeightField): THREE.BufferGeometry {
   return geometry
 }
 
-function createCoalMaterial(): THREE.ShaderMaterial {
+function createCoalMaterial(smoothCoal: boolean): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
+    defines: smoothCoal ? { SMOOTH_COAL: 1 } : {},
     side: THREE.DoubleSide,
-    transparent: false,
+    transparent: smoothCoal,
     vertexShader: `
       attribute float coalThickness;
       varying float vCoal;
       varying vec3 vWorldPosition;
+      #ifdef SMOOTH_COAL
+      varying vec3 vCoalNormal;
+      #endif
       void main() {
         vCoal = coalThickness;
         vec4 world = modelMatrix * vec4(position, 1.0);
         vWorldPosition = world.xyz;
+        #ifdef SMOOTH_COAL
+        vCoalNormal = mat3(modelMatrix) * normal;
+        #endif
         gl_Position = projectionMatrix * viewMatrix * world;
       }
     `,
     fragmentShader: `
       varying float vCoal;
       varying vec3 vWorldPosition;
+      #ifdef SMOOTH_COAL
+      varying vec3 vCoalNormal;
+      #endif
       float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }
       float noise(vec2 p) {
         vec2 i = floor(p); vec2 f = fract(p); f = f * f * (3.0 - 2.0 * f);
@@ -402,7 +422,11 @@ function createCoalMaterial(): THREE.ShaderMaterial {
       float fbm(vec2 p) { return noise(p) * .57 + noise(p * 2.07) * .29 + noise(p * 5.11) * .14; }
       void main() {
         if (vCoal < 0.002) discard;
+        #ifdef SMOOTH_COAL
+        vec3 normal = normalize(vCoalNormal);
+        #else
         vec3 normal = normalize(cross(dFdx(vWorldPosition), dFdy(vWorldPosition)));
+        #endif
         if (!gl_FrontFacing) normal = -normal;
         vec2 coalUv = vWorldPosition.xy;
         float coarse = fbm(coalUv * 0.16);
@@ -415,7 +439,12 @@ function createCoalMaterial(): THREE.ShaderMaterial {
         vec3 dry = vec3(0.145, 0.132, 0.103);
         vec3 color = mix(compacted, dry, coarse * 0.62 + grain * 0.12);
         color *= 0.42 + diffuse * 0.62 - slope * 0.08;
+        #ifdef SMOOTH_COAL
+        // 坡脚极薄的散煤渐显，避免低于一个网格高度差的边缘呈硬切线。
+        gl_FragColor = vec4(color, smoothstep(0.002, 0.08, vCoal));
+        #else
         gl_FragColor = vec4(color, 1.0);
+        #endif
       }
     `,
   })

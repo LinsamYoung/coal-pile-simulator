@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
 import * as radarSimulation from '../simulation/RadarSimulation'
-import { crc32, createStoredZip, pointsToPly, radarBatchFiles } from './RadarExporter'
+import { crc32, createStoredZip, pointsToPly, radarBatchFiles, scanResultFiles } from './RadarExporter'
 import { createCircularYard } from '../simulation/CircularYard'
-import { radarPosition, scanRadar, type RadarConfig } from '../simulation/RadarSimulation'
+import { createRadarFrame } from '../simulation/RadarAnalysis'
+import { alignStation, createRadar, radarPosition, scanRadar, type RadarConfig } from '../simulation/RadarSimulation'
 
 describe('雷达 PLY 与 ZIP', () => {
   it('完整保留场心坐标与空点文件头', () => {
@@ -54,6 +55,37 @@ describe('雷达 PLY 与 ZIP', () => {
       }
     } finally {
       scan.mockRestore()
+    }
+  })
+  it('冻结站位的场景轴方向与同批 PLY 文件头和局部坐标一致', () => {
+    const radars = [createRadar(1, -12, 9), createRadar(2, 8, -16, 'wall')]
+    const results = radars.map(radar => {
+      const frozen = Object.freeze({ ...radar, roll: 90, gimbalStart: -45 })
+      const { origin, basis } = createRadarFrame(frozen)
+      const points = Object.values(basis).map(axis => ({
+        x: origin.x + axis.x * 8, y: origin.y + axis.y * 8, z: origin.z + axis.z * 8,
+      }))
+      return { radar: frozen, points, candidates: points.length, rawHits: points.length }
+    })
+    radars[0].x = 12
+    alignStation(radars[0])
+    expect(createRadarFrame(radars[0]).basis.x).not.toEqual(createRadarFrame(results[0].radar).basis.x)
+
+    const batch = { id: 'frozen', createdAt: '', field: createCircularYard(), tolerance: 0, results }
+    const files = scanResultFiles(batch)
+    for (let i = 0; i < results.length; i++) {
+      const { basis } = createRadarFrame(results[i].radar)
+      const ply = new TextDecoder().decode(files[2 * i + 1].data)
+      const worldPly = new TextDecoder().decode(files[2 * i].data)
+      for (const [key, { x, y, z }] of Object.entries(basis)) {
+        const basisText = `basis_${key} ${x} ${y} ${z}`
+        expect(ply).toContain(basisText)
+        expect(worldPly).toContain(basisText)
+      }
+      const [x, y, z] = ply.split('end_header\n')[1].trim().split('\n').map(line => line.split(' ').map(Number))
+      expect(x.map(value => value + 0)).toEqual([8, 0, 0])
+      expect(y.map(value => value + 0)).toEqual([0, 8, 0])
+      expect(z.map(value => value + 0)).toEqual([0, 0, 8])
     }
   })
   it('ZIP 包含两组成对空 PLY，路径唯一且没有目录记录或其他文件', async () => {

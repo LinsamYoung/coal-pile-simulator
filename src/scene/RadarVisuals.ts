@@ -2,6 +2,7 @@ import * as THREE from 'three'
 import type { RadarConfig, ScanPoint } from '../simulation/RadarSimulation'
 import { gimbalAngles, spinAngles, physicalDirection, radarDirection, radarPosition } from '../simulation/RadarSimulation'
 import { CIRCULAR_FOOTPRINT, containsPoint, rayExitDistance, type YardFootprint } from '../simulation/YardFootprint'
+import { RadarAxes } from './RadarAxes'
 
 export function directionBins(radar: RadarConfig): boolean[] {
   const bins = Array<boolean>(180).fill(false)
@@ -49,10 +50,13 @@ export class RadarVisuals {
   readonly markers = new THREE.Group()
   private readonly sectors = new THREE.Group()
   private readonly preview = new THREE.Group()
+  private readonly axes: RadarAxes
+  private readonly outlines = new Map<number, { material: THREE.LineBasicMaterial; color: string }>()
   private readonly ghostProjection = new THREE.Mesh(new THREE.RingGeometry(0.6, 1.1, 24), new THREE.MeshBasicMaterial({ color: '#ffdc77', depthTest: false, side: THREE.DoubleSide }))
   private readonly ghost = new THREE.Mesh(new THREE.SphereGeometry(1.1, 16, 12), new THREE.MeshBasicMaterial({ color: '#ffdc77', transparent: true, opacity: 0.65, depthTest: false }))
-  constructor() {
-    this.object.add(this.sectors, this.markers, this.preview, this.ghost, this.ghostProjection)
+  constructor(container: HTMLElement) {
+    this.axes = new RadarAxes(container)
+    this.object.add(this.sectors, this.markers, this.preview, this.ghost, this.ghostProjection, this.axes.object)
     this.ghost.visible = false
     this.ghostProjection.visible = false
   }
@@ -80,9 +84,18 @@ export class RadarVisuals {
     this.preview.renderOrder = 9
   }
   setReferenceVisible(visible: boolean): void { this.sectors.visible = visible }
+  updateView(camera: THREE.Camera): void { this.axes.updateView(camera) }
+  selectRadar(radar: RadarConfig | null): void {
+    this.axes.setRadar(radar)
+    for (const [id, { material, color }] of this.outlines) {
+      material.color.set(id === radar?.id ? '#ffffff' : color)
+      material.opacity = id === radar?.id ? 1 : 0.4
+    }
+  }
   update(radars: readonly RadarConfig[], selectedId?: number, footprint: YardFootprint = CIRCULAR_FOOTPRINT): void {
     this.clear(this.markers)
     this.clear(this.sectors)
+    this.outlines.clear()
     for (const radar of radars) {
       const origin = radarPosition(radar)
       const marker = new THREE.Mesh(new THREE.CylinderGeometry(0.85, 0.85, 1.4, 16), new THREE.MeshBasicMaterial({ color: radar.color, depthTest: false }))
@@ -129,9 +142,12 @@ export class RadarVisuals {
       this.sectors.add(sector)
       const outlineGeometry = new THREE.BufferGeometry()
       outlineGeometry.setAttribute('position', new THREE.Float32BufferAttribute(edges, 3))
-      const outline = new THREE.LineSegments(outlineGeometry, new THREE.LineBasicMaterial({ color: radar.id === selectedId ? '#ffffff' : radar.color, transparent: true, opacity: radar.id === selectedId ? 1 : 0.4, depthTest: false }))
+      const material = new THREE.LineBasicMaterial({ transparent: true, depthTest: false })
+      const outline = new THREE.LineSegments(outlineGeometry, material)
       outline.renderOrder = 6
       this.sectors.add(outline)
+      this.outlines.set(radar.id, { material, color: radar.color })
     }
+    this.selectRadar(radars.find(radar => radar.id === selectedId) ?? null)
   }
 }

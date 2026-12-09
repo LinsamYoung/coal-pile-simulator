@@ -57,14 +57,35 @@ export function overlapPoints(a: readonly ScanPoint[], b: readonly ScanPoint[], 
     ratioA: a.length ? commonA.length / a.length : 0, ratioB: b.length ? commonB.length / b.length : 0, commonA, commonB }
 }
 
+export function createRadarFrame(radar: RadarConfig) {
+  const origin = radarPosition(radar)
+  const yaw = radarYaw(radar)
+  const angle = (yaw % 360) * Math.PI / 180
+  const cosine = Math.cos(angle), sine = Math.sin(angle)
+  const basis = {
+    x: { x: cosine, y: sine, z: 0 },
+    y: { x: -sine, y: cosine, z: 0 },
+    z: { x: 0, y: 0, z: 1 },
+  }
+  // 站位坐标固定在扫描起始朝向，供场景、点云导出和站间配准共用。
+  return {
+    origin,
+    yaw,
+    basis,
+    toLocal(point: ScanPoint): ScanPoint {
+      const x = point.x - origin.x, y = point.y - origin.y
+      return { x: basis.x.x * x + basis.x.y * y, y: basis.y.x * x + basis.y.y * y, z: point.z - origin.z }
+    },
+    toWorld(point: ScanPoint): ScanPoint {
+      return { x: origin.x + basis.x.x * point.x + basis.y.x * point.y, y: origin.y + basis.x.y * point.x + basis.y.y * point.y, z: origin.z + point.z }
+    },
+  }
+}
 export function worldToLocal(point: ScanPoint, radar: RadarConfig): ScanPoint {
-  const origin = radarPosition(radar), yaw = (radarYaw(radar) % 360) * Math.PI / 180
-  const x = point.x - origin.x, y = point.y - origin.y
-  return { x: Math.cos(yaw) * x + Math.sin(yaw) * y, y: -Math.sin(yaw) * x + Math.cos(yaw) * y, z: point.z - origin.z }
+  return createRadarFrame(radar).toLocal(point)
 }
 export function localToWorld(point: ScanPoint, radar: RadarConfig): ScanPoint {
-  const origin = radarPosition(radar), yaw = (radarYaw(radar) % 360) * Math.PI / 180
-  return { x: origin.x + Math.cos(yaw) * point.x - Math.sin(yaw) * point.y, y: origin.y + Math.sin(yaw) * point.x + Math.cos(yaw) * point.y, z: origin.z + point.z }
+  return createRadarFrame(radar).toWorld(point)
 }
 export function stationTransform(from: RadarConfig, to: RadarConfig): { yaw: number; translation: ScanPoint } {
   // 将来源站固定局部坐标转换到目标站固定局部坐标，供配准误差真值比较。

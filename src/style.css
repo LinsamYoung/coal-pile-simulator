@@ -189,6 +189,7 @@ dialog .confirm-clear { border-color: transparent; background: #db7952; color: #
 .toast.is-error { border-color: rgba(245,138,92,.38); color: #f0aa8b; }
 
 .yard-sidebar { overflow: auto; scrollbar-width: thin; scrollbar-color: #3a433c transparent; }
+#cut-depth-control[hidden] { display: none; }
 .yard-switch { position: sticky; top: 0; z-index: 1; display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin: 20px 20px 0; padding: 4px; border: 1px solid var(--line); border-radius: 7px; background: #131915; }
 .yard-switch button { min-height: 34px; border: 1px solid transparent; border-radius: 4px; background: transparent; color: #b4bfb7; font-size: 12px; cursor: pointer; }
 .yard-switch button:hover { color: #fff; }
@@ -264,6 +265,9 @@ dialog .confirm-clear { border-color: transparent; background: #db7952; color: #
 .radar-section > .radar-spacing input { width: 66px; }
 #radar-validation { color: #f0beab; }
 .camera-axes { position: absolute; right: 16px; bottom: 16px; width: 112px; height: 112px; z-index: 7; pointer-events: none; user-select: none; }
+.radar-local-axes { position: absolute; inset: 0; z-index: 6; pointer-events: none; user-select: none; }
+.radar-axis-label { position: absolute; top: 0; left: 0; padding: 2px 4px; border-radius: 3px; background: #13211de8; font: 700 12px/1.2 'DM Mono', monospace; }
+.radar-axis-label.is-end-on::before { position: absolute; right: 100%; bottom: -1px; width: 5px; height: 5px; border-radius: 50%; background: currentColor; box-shadow: 0 0 0 1px #13211d; content: ''; }
 .radar-range-presets { display: flex; gap: 8px; margin: 10px 0; }
 .radar-range-presets button { flex: 1; padding: 6px; background: #202a23; color: #dce5dc; border: 1px solid #536155; border-radius: 4px; cursor: pointer; }
 .radar-beam-settings { margin: 14px 0; padding: 10px; min-width: 0; border: 1px solid #435346; border-radius: 6px; }

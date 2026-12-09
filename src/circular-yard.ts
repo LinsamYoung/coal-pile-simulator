@@ -8,13 +8,13 @@ import { overlapPoints, stationTransform, registrationError } from './simulation
 import { downloadBlob } from './io/PointCloudExporter'
 import { createCircularYardScenery, YARD_VIEW_RADIUS } from './scene/CircularYardScenery'
 import { SceneController } from './scene/SceneController'
-import { applyBrushStroke } from './simulation/BrushEngine'
+import { StockyardPass, workRadius } from './simulation/StockyardWork'
 import { CELL_SIZE, CLEARANCE_RADIUS, createCircularYard, isYardWorkArea, WALL_HEIGHT, YARD_RADIUS } from './simulation/CircularYard'
 import { createStripYard, STRIP_CELL_SIZE, STRIP_LENGTH, STRIP_WIDTH } from './simulation/StripYard'
 import { CIRCULAR_FOOTPRINT, STRIP_FOOTPRINT, containsPoint, snapToEdge, type YardFootprint } from './simulation/YardFootprint'
 import type { HeightField } from './simulation/HeightField'
 import { calculateCoalStatistics } from './simulation/VolumeCalculator'
-import type { BrushSettings, ToolMode } from './types'
+import type { ToolMode } from './types'
 
 const propertyFields = [
   ['x', '位置 X（m）', -STRIP_LENGTH / 2, STRIP_LENGTH / 2], ['y', '位置 Y（m）', -STRIP_WIDTH / 2, STRIP_WIDTH / 2], ['height', '离地高度 Z（m）', 0.1, 200],
@@ -56,14 +56,15 @@ app.innerHTML = `
       </section>
 
       <section class="section">
-        <div class="section-heading"><div><h2>堆取料</h2><p>在场内按住并拖动</p></div></div>
+        <div class="section-heading"><div><h2>堆取料</h2><p>按住定点落料，拖动连续堆料。取料从煤面选定一层，再拖动扫切。</p></div></div>
         <div class="tool-switch" aria-label="作业工具">
           <button id="deposit" class="tool-button is-active" aria-pressed="true" type="button"><span class="tool-symbol" aria-hidden="true">＋</span><b>堆料</b></button>
           <button id="excavate" class="tool-button" aria-pressed="false" type="button"><span class="tool-symbol excavate" aria-hidden="true">−</span><b>取料</b></button>
         </div>
         <div class="control-list">
-          <label class="range-control"><span>笔刷半径 <output id="radius-output"></output></span><input id="radius" type="range" min="1" max="14" step="0.5" value="6"></label>
-          <label class="range-control"><span>作业强度 <output id="strength-output"></output></span><input id="strength" type="range" min="0.5" max="10" step="0.5" value="5"></label>
+          <label class="range-control"><span>作业半径 <output id="radius-output"></output></span><input id="radius" type="range" min="1" max="14" step="0.5" value="6"></label>
+          <label class="range-control"><span>作业流量 <output id="strength-output"></output></span><input id="strength" type="range" min="1" max="80" step="1" value="16"></label>
+          <label class="range-control" id="cut-depth-control" hidden><span>取料层厚 <output id="cut-depth-output"></output></span><input id="cut-depth" type="range" min="0.3" max="3" step="0.1" value="1.2"></label>
           <label class="range-control"><span>安息角 <output id="repose-angle-output"></output></span><input id="repose-angle" type="range" min="25" max="45" step="1" value="37"></label>
         </div>
         <div class="inline-fields">
@@ -178,17 +179,17 @@ let yard = stripYard
 const scenery = createCircularYardScenery()
 const scene = new SceneController(element('viewport'), scenery)
 scene.enableCameraAxes(element('viewport'))
-const brush: BrushSettings = {
-  mode: 'deposit', radius: 6, strength: 5, falloff: 0.6, maxHeight: 34, reposeAngleDeg: 37, relaxation: 0.35,
+const brush = {
+  mode: 'deposit' as ToolMode, radius: 6, rate: 16, cutDepth: 1.2, maxHeight: 34, reposeAngleDeg: 37,
 }
 const { canvas } = scene
-const radarVisuals = new RadarVisuals()
-scene.addOverlay(radarVisuals.object)
+const radarVisuals = new RadarVisuals(element('viewport'))
+scene.addOverlay(radarVisuals.object, camera => radarVisuals.updateView(camera))
 let placingRadar = false
 let ghostPoint: Vector3 | null = null
 let movingRadar: RadarConfig | null = null
 let copySource: RadarConfig | null = null
-let draggingRadar: number | null = null
+let radarPress: { pointerId: number; id: number; x: number; y: number; moved: boolean } | null = null
 let selectedRadar: RadarConfig | null = null
 let rightStart: { x: number; y: number; id: number | null; moved: boolean } | null = null
 const resetButton = element<HTMLButtonElement>('reset-yard')
@@ -196,7 +197,7 @@ let density = 0.85
 let cutaway = true
 let pointerId: number | null = null
 let hover: Vector3 | null = null
-let from: Vector3 | null = null
+let workPass: StockyardPass | null = null
 let frame = 0
 let lastPaintAt = 0
 let lastStatsAt = 0
@@ -236,9 +237,8 @@ function showYard(): void {
 function switchYard(next: YardSession): void {
   if (yard === next) return
   rightStart = null
-  selectedRadar = null
   cancelRadarPlacement()
-  element('radar-properties').hidden = true
+  closeRadar()
   yard = next
   showYard()
 }
@@ -278,6 +278,7 @@ for (const mode of toolModes) {
   element(mode).addEventListener('click', () => {
     showLive()
     brush.mode = mode
+    element('cut-depth-control').hidden = mode !== 'excavate'
     for (const candidate of toolModes) {
       element(candidate).classList.toggle('is-active', mode === candidate)
       element(candidate).setAttribute('aria-pressed', String(mode === candidate))
@@ -285,7 +286,8 @@ for (const mode of toolModes) {
   })
 }
 bindRange('radius', (value) => { brush.radius = value }, ' m')
-bindRange('strength', (value) => { brush.strength = value }, ' m/s')
+bindRange('strength', (value) => { brush.rate = value }, ' m³/s')
+bindRange('cut-depth', (value) => { brush.cutDepth = value }, ' m')
 bindRange('repose-angle', (value) => { brush.reposeAngleDeg = value }, '°')
 const densityInput = element<HTMLInputElement>('density')
 densityInput.addEventListener('input', () => {
@@ -317,27 +319,23 @@ clearDialog.addEventListener('submit', (event) => {
 
 function updateHover(event: PointerEvent): void {
   if (placingRadar) { updateRadarGhost(event); return }
-  if (yard.viewingSnapshot) { hover = null; from = null; scene.setBrush(null, brush.radius, brush.mode); return }
+  if (yard.viewingSnapshot) { hover = null; scene.setBrush(null, brush.radius, brush.mode); return }
   const hit = scene.pick(event.clientX, event.clientY)
   const inside = hit && (yard === circularYard ? isYardWorkArea(hit.x, hit.y) : containsPoint(yard.footprint, hit.x, hit.y))
   hover = inside ? hit : null
-  if (!hover) from = null
-  scene.setBrush(hover, brush.radius, brush.mode)
+  if (!hover) workPass?.breakPath()
+  scene.setBrush(hover, workRadius(brush.mode, brush.radius, yard.field.cellSize), brush.mode)
 }
 
 function paint(time: number): void {
   if (pointerId === null) return
   const elapsed = Math.min(0.08, (time - lastPaintAt) / 1000)
   lastPaintAt = time
-  if (hover) {
-    const changed = applyBrushStroke(yard.field, from ?? hover, hover, elapsed, brush)
-    from = hover
-    if (changed.length > 0) {
-      scene.updateCoalMesh()
-      if (time - lastStatsAt >= 100) {
-        updateStatistics()
-        lastStatsAt = time
-      }
+  if (hover && workPass?.apply(hover, elapsed)) {
+    scene.updateCoalMesh()
+    if (time - lastStatsAt >= 100) {
+      updateStatistics()
+      lastStatsAt = time
     }
   }
   frame = requestAnimationFrame(paint)
@@ -347,13 +345,14 @@ function endStroke(): void {
   if (pointerId === null) return
   if (canvas.hasPointerCapture(pointerId)) canvas.releasePointerCapture(pointerId)
   pointerId = null
-  from = null
   cancelAnimationFrame(frame)
+  if (workPass?.settle(25)) scene.updateCoalMesh()
+  workPass = null
   updateStatistics()
 }
 
 canvas.addEventListener('pointermove', (event) => {
-  if (draggingRadar !== null) { updateRadarGhost(event); return }
+  if (updateRadarDrag(event)) return
   if (rightStart && Math.hypot(event.clientX - rightStart.x, event.clientY - rightStart.y) > 4) rightStart.moved = true
 
   if (event.isPrimary && (event.buttons === 0 || event.pointerId === pointerId)) updateHover(event)
@@ -362,35 +361,30 @@ canvas.addEventListener('pointerleave', () => {
   ghostPoint = null
   radarVisuals.showGhost(null)
   hover = null
-  from = null
+  workPass?.breakPath()
   scene.setBrush(null, brush.radius, brush.mode)
 })
 canvas.addEventListener('pointerdown', (event) => {
-  if (yard.viewingSnapshot && event.button === 0) return
   if (event.button === 2) {
     const object = scene.pickOverlay(event.clientX, event.clientY, radarVisuals.markers)
     rightStart = { x: event.clientX, y: event.clientY, id: object?.userData.radarId ?? null, moved: false }
   }
-  if (event.button === 0 && !placingRadar) {
+  if (event.button === 0 && event.isPrimary && !placingRadar) {
     const object = scene.pickOverlay(event.clientX, event.clientY, radarVisuals.markers)
     if (object) {
-      movingRadar = yard.radars.find(radar => radar.id === object.userData.radarId) ?? null
-      if (movingRadar) {
-        endStroke()
-        selectedRadar = movingRadar
-        draggingRadar = event.pointerId
-        canvas.setPointerCapture(event.pointerId)
-        updateRadarGhost(event)
-        return
-      }
+      endStroke()
+      radarPress = { pointerId: event.pointerId, id: object.userData.radarId, x: event.clientX, y: event.clientY, moved: false }
+      canvas.setPointerCapture(event.pointerId)
+      return
     }
   }
+  if (yard.viewingSnapshot && event.button === 0) return
   if (placingRadar && event.button === 0) {
     updateRadarGhost(event)
     commitRadarPlacement()
     return
   }
-  if (event.button === 0) element('radar-properties').hidden = true
+  if (event.button === 0) closeRadar()
 
   if (!event.isPrimary) {
     endStroke()
@@ -401,6 +395,7 @@ canvas.addEventListener('pointerdown', (event) => {
   updateHover(event)
   if (!hover) return
   pointerId = event.pointerId
+  workPass = new StockyardPass(yard.field, hover, { ...brush })
   canvas.setPointerCapture(pointerId)
   lastPaintAt = performance.now() - 16
   paint(performance.now())
@@ -418,19 +413,18 @@ function placementMode(): 'roof' | 'wall' {
 function showLive(): void {
   endStroke()
   hover = null
-  from = null
   yard.viewingSnapshot = false
   radarVisuals.setReferenceVisible(true)
   element('view-mode').textContent = '当前煤堆编辑 · 浅色范围为平地参考可达范围，不计煤堆遮挡'
   radarVisuals.update(yard.radars, selectedRadar?.id, yard.footprint)
-  scene.setHeightField(yard.field, { showFlatGround: yard === stripYard })
+  scene.setHeightField(yard.field, { showFlatGround: yard === stripYard, smoothCoal: true })
   radarVisuals.setPreview([])
   updateStatistics()
 }
 function setRadarPlacement(active: boolean): void {
   const wasPlacing = placingRadar
   endStroke()
-  if (active) { showLive(); element('radar-properties').hidden = true }
+  if (active) { closeRadar(); showLive() }
   placingRadar = active
   ghostPoint = null
   radarVisuals.showGhost(null)
@@ -455,15 +449,29 @@ function setRadarPlacement(active: boolean): void {
 }
 
 function cancelRadarPlacement(): void {
-  const pointer = draggingRadar
-  draggingRadar = null
-  if (pointer !== null && canvas.hasPointerCapture(pointer)) canvas.releasePointerCapture(pointer)
+  const press = radarPress
+  radarPress = null
+  if (press && canvas.hasPointerCapture(press.pointerId)) canvas.releasePointerCapture(press.pointerId)
   setRadarPlacement(false)
+}
+
+function updateRadarDrag(event: PointerEvent): boolean {
+  const press = radarPress
+  if (!press || event.pointerId !== press.pointerId) return false
+  if (!press.moved && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 4) {
+    press.moved = true
+    if (!yard.viewingSnapshot) {
+      movingRadar = yard.radars.find(radar => radar.id === press.id) ?? null
+      closeRadar()
+    }
+  }
+  if (movingRadar) updateRadarGhost(event)
+  return true
 }
 
 function updateRadarGhost(event: PointerEvent): void {
   const mode = placementMode()
-  const projectionHeight = movingRadar && draggingRadar !== null
+  const projectionHeight = movingRadar && radarPress?.moved
     ? radarPosition(movingRadar).z
     : yard === circularYard && mode === 'wall' ? WALL_HEIGHT : 0
   const point = scene.pickPlane(event.clientX, event.clientY, projectionHeight)
@@ -492,10 +500,14 @@ function commitRadarPlacement(): void {
   const moved = movingRadar
   setRadarPlacement(false)
   refreshRadars()
-  if (moved) openRadar(moved, canvas.getBoundingClientRect().left + 24, canvas.getBoundingClientRect().top + 70)
+  if (moved) openRadar(moved)
 }
 function refreshRadars(): void {
-  radarVisuals.update(yard.viewingSnapshot && yard.retainedBatch ? yard.retainedBatch.results.map(result => result.radar) : yard.radars, selectedRadar?.id, yard.footprint)
+  const snapshot = yard.viewingSnapshot ? yard.retainedBatch : null
+  if (snapshot) {
+    const selected = element<HTMLSelectElement>('preview-radar').value
+    radarVisuals.update(snapshot.results.map(result => result.radar), selected ? Number(selected) : undefined, yard.footprint)
+  } else radarVisuals.update(yard.radars, selectedRadar?.id, yard.footprint)
   updateScanControls()
   const sources = element<HTMLSelectElement>('copy-radar-source')
   const previous = sources.value
@@ -512,21 +524,37 @@ function refreshRadars(): void {
     button.style.setProperty('--radar-color', radar.color)
     const p = radarPosition(radar)
     button.textContent = `雷达 ${String(radar.id).padStart(3, '0')} · ${placementName(radar.placement)} (${p.x.toFixed(1)}, ${p.y.toFixed(1)}, ${p.z.toFixed(1)})`
-    button.addEventListener('click', () => openRadar(radar, canvas.getBoundingClientRect().left + 24, canvas.getBoundingClientRect().top + 70))
+    button.addEventListener('click', () => openRadar(radar))
     return button
   }))
 }
-function openRadar(radar: RadarConfig, clientX: number, clientY: number): void {
+function closeRadar(): void {
+  element('radar-properties').hidden = true
+  if (!selectedRadar) return
+  selectedRadar = null
+  radarVisuals.selectRadar(null)
+}
+function selectSceneRadar(id: number): void {
+  if (yard.viewingSnapshot) {
+    element<HTMLSelectElement>('preview-radar').value = String(id)
+    previewBatch()
+    return
+  }
+  const radar = yard.radars.find(radar => radar.id === id)
+  if (radar) openRadar(radar)
+}
+function openRadar(radar: RadarConfig): void {
   if (placingRadar) setRadarPlacement(false)
   if (yard.viewingSnapshot) showLive()
   selectedRadar = radar
   element<HTMLSelectElement>('radar-scan-window').value = radar.spinSweep === 360 ? 'full' : 'forward'
-  radarVisuals.update(yard.radars, radar.id, yard.footprint)
+  radarVisuals.selectRadar(radar)
   const panel = element('radar-properties')
   const bounds = element('viewport').getBoundingClientRect()
   panel.hidden = false
-  panel.style.left = `${Math.max(8, Math.min(bounds.width - panel.offsetWidth - 8, clientX - bounds.left + 12))}px`
-  panel.style.top = `${Math.max(58, Math.min(bounds.height - panel.offsetHeight - 8, clientY - bounds.top + 12))}px`
+  const anchor = scene.projectPoint(radarPosition(radar))
+  panel.style.left = `${anchor.x < 0 ? bounds.width - panel.offsetWidth - 8 : 8}px`
+  panel.style.top = '58px'
   element('radar-title').textContent = `雷达 ${String(radar.id).padStart(3, '0')} · ${placementName(radar.placement)}`
   element('radar-validation').textContent = ''
   for (const key of ['beamCount', 'beamMin', 'beamMax'] as const) element<HTMLInputElement>(`radar-${key}`).value = String(radar[key])
@@ -553,35 +581,40 @@ element('copy-radar').addEventListener('click', () => {
   setRadarPlacement(true)
 })
 element('placement-mode').addEventListener('change', () => { if (placingRadar) setRadarPlacement(true) })
-element('close-radar').addEventListener('click', () => { element('radar-properties').hidden = true })
+element('close-radar').addEventListener('click', closeRadar)
 element('move-radar').addEventListener('click', () => {
   if (!selectedRadar) return
   movingRadar = selectedRadar
-  element('radar-properties').hidden = true
   setRadarPlacement(true)
 })
 window.addEventListener('keydown', event => {
   if (event.key === 'Escape') {
     cancelRadarPlacement()
-    element('radar-properties').hidden = true
+    closeRadar()
+    const preview = element<HTMLSelectElement>('preview-radar')
+    if (yard.viewingSnapshot && preview.value) {
+      preview.value = ''
+      previewBatch()
+    }
   }
 })
 canvas.addEventListener('pointerup', event => {
-  if (event.pointerId === draggingRadar) {
-    updateRadarGhost(event)
-    if (ghostPoint) commitRadarPlacement()
-    else setRadarPlacement(false)
-    draggingRadar = null
+  const press = radarPress
+  if (press?.pointerId === event.pointerId) {
+    updateRadarDrag(event)
+    radarPress = null
     if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId)
+    if (!press.moved) selectSceneRadar(press.id)
+    else if (ghostPoint) commitRadarPlacement()
+    else setRadarPlacement(false)
   }
   if (event.button !== 2 || !rightStart) return
   if (!rightStart.moved && rightStart.id !== null) {
-    const radar = yard.radars.find(r => r.id === rightStart!.id)
-    if (radar) openRadar(radar, event.clientX, event.clientY)
+    selectSceneRadar(rightStart.id)
   }
   rightStart = null
 })
-canvas.addEventListener('pointercancel', () => { draggingRadar = null; setRadarPlacement(false) })
+canvas.addEventListener('pointercancel', () => { rightStart = null; cancelRadarPlacement() })
 for (const [key] of propertyFields) {
   const input = element<HTMLInputElement>(`radar-${key}`)
   input.addEventListener('input', () => {
@@ -639,8 +672,7 @@ for (const button of document.querySelectorAll<HTMLButtonElement>('[data-range-p
 element('delete-radar').addEventListener('click', () => {
   if (!selectedRadar) return
   yard.radars.splice(yard.radars.indexOf(selectedRadar), 1)
-  selectedRadar = null
-  element('radar-properties').hidden = true
+  closeRadar()
   refreshRadars()
 })
 element('roof-presets').addEventListener('click', () => {
@@ -678,7 +710,7 @@ function updateScanControls(): void {
     element('radar-status').textContent = `雷达 ${progress.radarId} · ${progress.completed.toLocaleString()} / ${progress.total.toLocaleString()} 条射线 · ${progress.retained.toLocaleString()} 点`
   } else if (!placingRadar) {
     const radarStatus = yard.radars.length
-      ? `已布设 ${yard.radars.length} 台雷达 · 拖动移动 / 右键设置`
+      ? `已布设 ${yard.radars.length} 台雷达 · 点击查看坐标轴 / 拖动移位`
       : `${placementName('roof')}模式自动切换俯视，左键放置，Esc 取消。`
     element('radar-status').textContent = yard.scanError || radarStatus
   }
@@ -706,7 +738,7 @@ async function generateBatch(): Promise<ScanBatch | null> {
     session.retainedBatch = batch
     if (yard === session) {
       updateBatchUI()
-      if (!placingRadar && draggingRadar === null && pointerId === null) previewBatch()
+      if (!placingRadar && radarPress === null && pointerId === null) previewBatch()
     } else session.viewingSnapshot = true
     return batch
   } catch (error) {
@@ -751,15 +783,14 @@ function updateBatchUI(): void {
 function previewBatch(): void {
   if (!yard.retainedBatch) return
   cancelRadarPlacement()
-  element('radar-properties').hidden = true
+  closeRadar()
   hover = null
-  from = null
   yard.viewingSnapshot = true
   radarVisuals.setReferenceVisible(false)
   element('view-mode').textContent = `正在查看冻结快照 ${yard.retainedBatch.id}（编辑请返回当前煤堆）`
-  radarVisuals.update(yard.retainedBatch.results.map(result => result.radar), undefined, yard.footprint)
-  scene.setHeightField(yard.retainedBatch.field, { showFlatGround: yard === stripYard })
   const selected = element<HTMLSelectElement>('preview-radar').value
+  radarVisuals.update(yard.retainedBatch.results.map(result => result.radar), selected ? Number(selected) : undefined, yard.footprint)
+  scene.setHeightField(yard.retainedBatch.field, { showFlatGround: yard === stripYard, smoothCoal: true })
   radarVisuals.setPreview(yard.retainedBatch.results.filter(result => !selected || result.radar.id === Number(selected)).map(result => ({ points: result.points, color: result.radar.color })))
   updateStatistics()
 }
@@ -784,13 +815,12 @@ element('analyze-overlap').addEventListener('click', () => {
   element('station-reference').textContent = `已知固定站位变换 B→A\n绕 Z 旋转 ${transform.yaw.toFixed(4)}°\n平移 (${transform.translation.x.toFixed(4)}, ${transform.translation.y.toFixed(4)}, ${transform.translation.z.toFixed(4)}) m\np_A = Rz(角度) · p_B + 平移`
   endStroke()
   hover = null
-  from = null
   scene.setBrush(null, brush.radius, brush.mode)
   yard.viewingSnapshot = true
   radarVisuals.setReferenceVisible(false)
   element('view-mode').textContent = `正在查看冻结快照 ${yard.retainedBatch!.id} 的共同可见点`
   radarVisuals.update(yard.retainedBatch!.results.map(result => result.radar), undefined, yard.footprint)
-  scene.setHeightField(yard.retainedBatch!.field, { showFlatGround: yard === stripYard })
+  scene.setHeightField(yard.retainedBatch!.field, { showFlatGround: yard === stripYard, smoothCoal: true })
   radarVisuals.setPreview([{ points: overlap.commonA, color: a.radar.color }, { points: overlap.commonB, color: b.radar.color }])
   updateStatistics()
 })
